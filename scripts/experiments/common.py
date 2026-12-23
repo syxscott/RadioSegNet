@@ -289,25 +289,33 @@ class SegDS:
         x = torch.from_numpy(self.imgs[i]).float().unsqueeze(0) / 255.0
         y = torch.from_numpy(self.labs[i]).long()
         pad = torch.from_numpy(self.masks[i]).bool()
-        if self.exclude is None:
-            valid = pad
-        else:
-            valid = pad & (~torch.from_numpy(self.exclude[i]).bool())
-        v = pad          # 光度增强后清零用的是 pad，不是 valid
+        exc = (torch.zeros_like(pad) if self.exclude is None
+               else torch.from_numpy(self.exclude[i]).bool())
         if self.augment:
-            if random.random() < 0.5:
-                x = torch.flip(x, [2]); y = torch.flip(y, [1]); v = torch.flip(v, [1])
-            if random.random() < 0.5:
-                x = torch.flip(x, [1]); y = torch.flip(y, [0]); v = torch.flip(v, [0])
-            if random.random() < 0.5:
-                k_ = random.choice([1, 2, 3])
-                x = torch.rot90(x, k_, [1, 2]); y = torch.rot90(y, k_, [0, 1])
-                v = torch.rot90(v, k_, [0, 1])
+            # **几何变换必须同时作用到 x / y / pad / exc**。
+            # v5 修复：原来只变换 x/y/pad，valid 是增强**之前**算好的 ——
+            # 带 exclude（--ignore-stuff）时掩膜与图像错位，loss 和指标全歪。
+            fh = random.random() < 0.5          # 左右翻转
+            fv = random.random() < 0.5          # 上下翻转
+            rk = random.choice([0, 1, 2, 3])    # 旋转 90° 的倍数
+
+            def T(t, d0):
+                """d0 = t 的第一个空间维下标（x 是 1，y/pad/exc 是 0）。"""
+                if fh:
+                    t = torch.flip(t, [d0 + 1])
+                if fv:
+                    t = torch.flip(t, [d0])
+                if rk:
+                    t = torch.rot90(t, rk, [d0, d0 + 1])
+                return t
+
+            x = T(x, 1); y = T(y, 0); pad = T(pad, 0); exc = T(exc, 0)
             b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
             x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
             # 亮度/对比度抖动会把补零区从 0 抬成随机灰度，而验证/测试时补零区恒为 0。
             # 必须重新清零，否则训练/评估分布不一致。**只清补零区，不清 ignore_region**。
-            x = x * v.unsqueeze(0).float()
+            x = x * pad.unsqueeze(0).float()
+        valid = pad & (~exc)
         return x, y, pad, valid
 
 

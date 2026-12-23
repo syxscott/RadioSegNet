@@ -135,7 +135,11 @@ if torch is not None:
     # **--ignore-stuff 的语义**：exclude 只扣 valid，**绝不能**把输入涂黑。
     # 取训练集里 ignore_region 非空的面板 —— 不能假设第 0 张就是（数据一变就误报）。
     tr_ids = set(sp["train"])
-    cand = [i for i in range(len(ids)) if ids[i] in tr_ids and stuff[i].any()]
+    cand_all = [i for i in range(len(ids)) if ids[i] in tr_ids and stuff[i].any()]
+    # 几何检查需要「rot90 后 pad 会变」的面板，否则检验是空转。
+    # 实测 711 个面板里 691 个是非对称的，正常都能挑到。
+    cand = [i for i in cand_all
+            if not np.array_equal(np.rot90(masks[i], 1), masks[i])] or cand_all
     ck(bool(cand), "训练集里找不到 ignore_region 非空的面板，无法验证 --ignore-stuff")
     if cand:
         j = ds.idx.index(cand[0])
@@ -161,6 +165,27 @@ if torch is not None:
            % (100 * fz))
         print("  增强后 ignore_region 内为 0 的比例: %.1f%%（原始 %.1f%%）"
               % (100 * fz, 100 * float((raw[s1] == 0).mean())))
+
+        # **几何变换必须同步作用到 valid**：强制「只 rot90(k=1)」，
+        # 若 valid 没跟着转，它就不等于 rot90(pad & ~exclude)。
+        # （翻转/旋转都保像素数，所以只能比位置，不能比个数。）
+        import random as _rnd
+        _sv = (_rnd.random, _rnd.choice)
+        _rnd.random = lambda: 0.9          # fh=False, fv=False
+        _rnd.choice = lambda seq: 1        # rk=1
+        try:
+            torch.manual_seed(0)
+            _, _, padr, valr = ds_aug[0]
+        finally:
+            _rnd.random, _rnd.choice = _sv
+        _pad0 = torch.from_numpy(masks[ds_aug.idx[0]]).bool()
+        _exc0 = torch.from_numpy(stuff[ds_aug.idx[0]]).bool()
+        _pad_e = torch.rot90(_pad0, 1, [0, 1])
+        _val_e = _pad_e & (~torch.rot90(_exc0, 1, [0, 1]))
+        ck(torch.equal(padr, _pad_e), "pad 没有跟着 rot90")
+        ck(torch.equal(valr, _val_e),
+           "valid 没有跟着几何变换走 —— 带 exclude 时掩膜与图像错位")
+        print("  增强几何同步: pad/valid 与 rot90 后的 (pad, pad&~exclude) 逐像素一致")
 
     # AttrDS：bool 键 + 水平翻转同步交换 dorsal_side 的 L/R
     tasks = {"orientation_known": {"vals": ["False", "True"],

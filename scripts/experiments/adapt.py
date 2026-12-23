@@ -206,7 +206,10 @@ def main():
                     pool = ft_pool[:]
                     random.Random(sd * 1000 + k).shuffle(pool)
                     # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序
-                    sub = SegDS(imgs, labs, masks, ids, set(pool[:k]), augment=True)
+                    # **exclude 必须带上**：少样本微调同样不能把邻标本/比例尺
+                    # 当负样本学（v5 漏了这一处，src/d_fe/d_te 都带了）。
+                    sub = SegDS(imgs, labs, masks, ids, set(pool[:k]),
+                                augment=True, exclude=exclude)
                     fit(net, sub, ep, lr)
                     fe = evaluate(net, d_fe, n_cls, a.task)
                     te = evaluate(net, d_te, n_cls, a.task)
