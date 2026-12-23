@@ -47,6 +47,15 @@ def main():
             continue
         R[b[:-5]] = d
 
+    # 属性任务的多数类基线（attr_baseline.py 产出；没有就留空列）
+    BL = None
+    for f in sorted(glob.glob(os.path.join(a.dir, "attr_majority_baseline*.json"))):
+        try:
+            with io.open(f, encoding="utf-8") as fh:
+                BL = json.load(fh)
+        except Exception:
+            pass
+
     L = []
     A = L.append
     A("# RadioSegNet 基线实验结果（v5）\n")
@@ -176,15 +185,22 @@ def main():
                 for v in vals:
                     if v not in tv.setdefault(t, []):
                         tv[t].append(v)
-        dv = sorted({t for r in rr for t in r.get("degenerate_attributes_val", [])})
-        dt = sorted({t for r in rr for t in r.get("degenerate_attributes_test", [])})
+        dv = sorted({t for r in rr
+                     for t in (list(r.get("degenerate_attributes_val") or [])
+                               + list(r.get("single_class_attributes_val") or []))})
+        dt = sorted({t for r in rr
+                     for t in (list(r.get("degenerate_attributes_test") or [])
+                               + list(r.get("single_class_attributes_test") or []))})
         A("\n## 5. 图像级属性（%s，%d 个种子，可评估=%s）\n" % (
             k, len(rr), ", ".join(ev)))
         if dv or dt:
-            A("> **退化属性**（该 split 内只有一个取值，macroF1 恒为 1.0，已从均值中排除）："
-              "val = %s；test = %s。\n" % (dv or "无", dt or "无"))
-        A("| 属性 | 取值 | val acc | val macroF1 | test acc | test macroF1 | n(test) |")
-        A("|---|---|---|---|---|---|---|")
+            A("> **† 退化/不可评估属性**（该 split 内 GT 只有一个取值，或词表外取值被 -1 "
+              "过滤后评估集只剩一个类；**已从均值中排除**）：val = %s；test = %s。"
+              "退化属性的 macroF1 仅在模型从不预测其它类时等于 1.0，一旦误报就会落在 "
+              "[0,1)，仍会虚高且跨划分不可比。\n" % (dv or "无", dt or "无"))
+        A("| 属性 | 取值 | val acc | val macroF1 | test acc | test macroF1 | n(test) | "
+          "多数类基线 test macroF1 |")
+        A("|---|---|---|---|---|---|---|---|")
 
         def agg_attr(nm, t, field):
             xs = [r[nm][t].get(field) for r in rr
@@ -200,11 +216,25 @@ def main():
         for t in ev:
             ns = [r["test"][t].get("n") for r in rr if t in r.get("test", {})]
             ns = [x for x in ns if x is not None]
-            A("| `%s` | %s | %s | %s | %s | %s | %s |" % (
-                t, "/".join(tv.get(t, [])), agg_attr("val", t, "acc"),
+            marks = []
+            if t in dv:
+                marks.append("val")
+            if t in dt:
+                marks.append("test")
+            label = "`%s`%s" % (t, (" †" + "/".join(marks)) if marks else "")
+            bl = None
+            if BL is not None:
+                bb = (BL.get("splits", {}).get(d.get("split", ""), {})
+                      .get("test", {}).get(t) or {})
+                bl = bb.get("majority_macroF1")
+                if bl is not None:
+                    bl = "%.4f" % bl
+            A("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                label, "/".join(tv.get(t, [])), agg_attr("val", t, "acc"),
                 agg_attr("val", t, "macroF1"), agg_attr("test", t, "acc"),
                 agg_attr("test", t, "macroF1"),
-                ("%d" % round(sum(ns) / len(ns))) if ns else "-"))
+                ("%d" % round(sum(ns) / len(ns))) if ns else "-",
+                bl if bl is not None else "—"))
 
     # 域适应
     for k in sorted(R):

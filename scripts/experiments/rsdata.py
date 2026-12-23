@@ -106,8 +106,8 @@ def prepare(size, force=False):
         _h = "noann"
     cache = os.path.join(CACHE_DIR, "cache_%s_%d_%s.npz" % (CACHE_SCHEMA, size, _h))
     if os.path.exists(cache) and not force:
-        z = np.load(cache)
-        _CACHE[key] = (z["imgs"], z["multi"], z["masks"], list(z["ids"]))
+        with np.load(cache) as z:
+            _CACHE[key] = (z["imgs"], z["multi"], z["masks"], list(z["ids"]))
         return _CACHE[key]
 
     coco = load_coco()
@@ -118,6 +118,8 @@ def prepare(size, force=False):
         byimg.setdefault(a["image_id"], []).append(a)
 
     names_c = [c["name"] for c in cats]
+    i_shell = names_c.index("shell")
+    i_bnd = names_c.index("shell_boundary")
     imgs, multi, masks, ids = [], [], [], []
     for im in sorted(coco["images"], key=lambda x: x["id"]):
         H, W = im["height"], im["width"]
@@ -134,10 +136,9 @@ def prepare(size, force=False):
         # 改成「shell 先 letterbox，再在 256 上做 3x3 腐蚀取壳壁带」，
         # 三个来源在模型输入分辨率下都是连续的 1 px 边界。
         # m 的第 1 维就是 cats 的顺序，直接用位置索引（不要再过 idx，那是 category_id -> 位置）
-        _names = [c["name"] for c in cats]
-        sh = m[_names.index("shell")].astype(np.uint8)
+        sh = m[i_shell].astype(np.uint8)
         er = cv2.erode(sh, np.ones((3, 3), np.uint8))
-        m[_names.index("shell_boundary")] = (sh & (1 - er)) > 0
+        m[i_bnd] = (sh & (1 - er)) > 0
         with Image.open(os.path.join(DATASET, im["file_name"])) as f:
             g0 = np.asarray(f.convert("L"))
         pad = letterbox_mask(g0, size)

@@ -21,9 +21,11 @@ scripts/
 │   ├── run_mt.py         按 task_group 拆头的多任务分割
 │   ├── adapt.py          少样本域适应（ft_pool / ft_eval 分离）
 │   ├── diag.py           平凡解对照 + 线宽诊断
+│   ├── attr_baseline.py  属性任务的多数类基线（不训练）
 │   ├── summarize.py      结果汇总成 Markdown
 │   ├── selfcheck.py      不训练的数据链自检
-│   ├── run_all.sh        实验矩阵
+│   ├── run_all.sh        实验矩阵（统一默认设置）
+│   ├── run_rest_v5.sh    v5 后 9 组的确切运行命令（3090）
 │   └── setup_remote.sh   远端环境准备 + 冒烟
 ├── pipeline/             标注管线与数据集构建
 │   ├── build_dataset.py      三批 COCO 合并 → dataset/
@@ -129,11 +131,13 @@ val/test **重复标本**（`duplicate_group`）的 xy2022 面板。不剔就是
 
 ---
 
-## 基线结果（v5，13 组已全部跑完）
+## 基线结果（v5，15 组已全部跑完）
 
 **先看这个。** v2 的数字（`seg` plateheldout test 0.1140 等）是在旧指标口径 +
 9 940 标注版本上跑的，**不能和 v5 直接比**（口径变更见报告 §4）。
-前 6 组跑在 RTX 4080 / torch 2.5.1，后 9 组（含 literature 三组）跑在 RTX 3090 / torch 2.9.1。
+15 组作业中 6 组跑在 RTX 4080 / torch 2.5.1、9 组跑在 RTX 3090 / torch 2.9.1；
+**同一 split 内也跨了两段硬件**（plateheldout 的 sqrt/mt 在 4080，cwnone/cwmedian/boundary/attr 在 3090；
+specimen 的 seg/boundary/attr 在 4080，mt 在 3090），跨作业对比含硬件与 PyTorch 主版本差异。
 
 | 作业 | 划分 | 种子 | val | test |
 |---|---|---:|---|---|
@@ -155,7 +159,8 @@ val/test **重复标本**（`duplicate_group`）的 xy2022 面板。不剔就是
 
 ⁽*⁾ literature 的 test（xiao2017，22 面板）core 6 类里 GT 只出现 `shell`/`spine`，
 test mIoU 只在 2 类上平均，val 在 6 类上平均，**两列不可比**。
-⁽**⁾ literature 的 val/test 有效属性集不同（val 3 个 / test 3 个，不重叠 2 个）。
+⁽**⁾ literature 的 val/test 有效属性集不同：val 有效 3 个（specimen_state/orientation_known/dorsal_side），
+test 有效 2 个（specimen_state/pore_status），只有 specimen_state 重叠；退化属性（test 的 perforation/orientation_known）已排除。
 
 完整报告：`docs/基线实验报告_v5_20261223.md`。
 
@@ -165,8 +170,13 @@ test mIoU 只在 2 类上平均，val 在 6 类上平均，**两列不可比**�
    仅 `cwmedian` 的 `ventral_wing` val 0.1420 ± 0.1537（极不稳定，test 0.0315）
 2. `line` 头几乎为 0（plateheldout 0；specimen 0.0066 / 0.0107），`caveal_rib` 只占 0.0154% 像素
 3. `region` 头偏低（plateheldout 0.0168 / 0.0428；specimen 0.1074 / 0.0917）
-4. adapt 的 xiao2017 test（22 面板）**没有统计功效**，且 seg/boundary 微调都是**负迁移**
-5. 类别权重 val 选 `sqrt`、test 选 `none`（0.2328 vs 0.1971），差异超过种子 std，需更多划分种子定论
+4. adapt 应分开读：**目标域 xiao2021（ft_eval）内微调有效**（seg 0.2176→0.2488，boundary 0.7928→0.8406），
+   但**对未见第三域 xiao2017（test）发生灾难性遗忘**（seg 0.7844→0.6051，boundary 0.8615→0.59–0.67）；
+   xiao2017 test 仅 22 面板，统计功效不足
+5. 类别权重 val 选 `sqrt`、test 选 `none`（0.2328 vs 0.1971），但两组配置**不同硬件**（4080/torch 2.5 vs 3090/torch 2.9），
+   差异同时含硬件因素，需同硬件补跑定论
+6. 属性任务多数未超过多数类基线：plateheldout `wing_side_verified` test 0.4146 = 基线 0.4146（塌到多数类）、
+   `dorsal_side` 0.3696 vs 0.3684；literature 两个有效属性均低于基线（见报告 §3.5/§5）
 
 ### 历史：v2 结果（9 940 标注，旧口径）
 
@@ -198,7 +208,7 @@ test mIoU 只在 2 类上平均，val 在 6 类上平均，**两列不可比**�
 | **`ignore_region` 当普通类参与 mIoU** | stuff 类占 train 标注 40.2%，主导指标 | 新增 `--ignore-stuff`，把它从 loss 与指标里 mask 掉 |
 | **17 类用互斥 softmax，后写的类吞掉先写的** | `zone` 嵌套在 `core` 内部，小类被覆盖 | `run_mt.py` 按 `task_group` 拆 6 个头，各自独立 softmax |
 | **`adapt` 的 ft_pool/ft_eval 随机按面板切** | `xiao2021` 的 `S2_M`/`S2_N` 是同一标本，会分到两边 = 泄漏 | 新增 `rsdata.split_ids_specimen_disjoint`，按**标本号**分组切 |
-| **编解码/指标在 3 个文件里各写一份** | 改一处漏两处，横向对比静默失效 | 抽到 `common.py`（`decode_rle`/`encode_rle`/`iou_table`/`boundary_f1`/`SegDS`/`AttrDS`） |
+| **编解码/指标在 3 个文件里各写一份** | 改一处漏两处，横向对比静默失效 | 抽到 `common.py`（`decode_rle`/`encode_rle`/`boundary_f1`/`class_weights`/`SegDS`/`AttrDS`） |
 | **工作目录强耦合** | 必须 `cd scripts/experiments` 才能跑 | `common.REPO_ROOT` 用 `Path(__file__)` 定位 |
 | **属性可评估性只判 train** | test 退化成常量时 macroF1 失真 | `evaluable_attributes` 可传任意 id 集合；`attribute_degenerate` 检查 val/test |
 

@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 import rsdata
-from common import iou_table, boundary_f1, IoUAccumulator, mean_std, REPO_ROOT
+from common import boundary_f1, IoUAccumulator, class_weights, mean_std, REPO_ROOT
 from rsmodel import MultiHeadUNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -153,13 +153,11 @@ def main():
             # 用 masks 会把 stuff 的像素算成 core 的背景，背景频次被抬高。
             hist = np.bincount(head_labs[h][tr_idx][head_valid[h][tr_idx]].ravel(),
                                minlength=heads[h]).astype(np.float64)
-            freq = hist / max(1, hist.sum())
-            w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
-            w = w / max(1e-9, w[freq > 0].mean())
+            # 与 run.py / adapt.py 共用 class_weights（sqrt 权重 + clip(0.05, 10)）；
             # 不要把 w[0] 硬编码成 0.05 —— 对二分类/稀疏头会把前景权重顶到
             # 背景的几十倍（line/region 头实测 200 倍），模型大面积误报。
-            w = np.clip(w, 0.05, 10.0)
-            cw[h] = torch.tensor(w / w.sum() * heads[h], dtype=torch.float32, device=DEV)
+            w = class_weights(hist, heads[h], "sqrt")
+            cw[h] = torch.tensor(w, dtype=torch.float32, device=DEV)
 
         net = MultiHeadUNet(heads, base=a.base).to(DEV)
         opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
@@ -277,7 +275,8 @@ def main():
            "per_head_test": {h: agg_head("test", h) for h in heads},
            "per_head_val_dice": {h: agg_head("val", h, "mDice") for h in heads},
            "per_head_test_dice": {h: agg_head("test", h, "mDice") for h in heads}}
-    json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with io.open(a.out, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
     print("== multitask/%s seeds=%s split_seed=%d ==" % (a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1"):
         if out[k]:

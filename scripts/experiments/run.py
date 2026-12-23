@@ -27,21 +27,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
-from common import (SegDS, AttrDS, iou_table, boundary_f1, IoUAccumulator,
-                    macro_f1, mean_std, REPO_ROOT)
+from common import (SegDS, AttrDS, boundary_f1, IoUAccumulator,
+                    macro_f1, class_weights, mean_std, REPO_ROOT)
 from rsmodel import UNet, AttrNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 from common import CORE_CLASSES, seg_label_map
-
-
-def masked_targets(y, valid, drop_idx=None):
-    """补零区（以及可选的某类）改成 -1，配合 cross_entropy(ignore_index=-1)。"""
-    t = torch.where(valid, y, torch.full_like(y, -1))
-    if drop_idx is not None:
-        t = torch.where(t == drop_idx, torch.full_like(t, -1), t)
-    return t
 
 
 def train_seg(a, seed):
@@ -229,8 +221,9 @@ def train_attr(a, seed):
         tasks[t] = {"vals": vals, "map": {v: i for i, v in enumerate(vals)}}
     if not tasks:
         return {"task": "attr", "split": a.split, "seed": seed, "error": "no evaluable attribute"}
-    # 在 val / test 内退化成常量的属性：macroF1 恒为 1.0（模型预测什么都是它），
-    # 混进均值只会虚高，而且不同划分之间不可比。**选模与汇总都必须排除**。
+    # 在 val / test 内退化成常量的属性：只有模型也从不预测其它类时 macroF1 才 = 1.0；
+    # 一旦误报其它类，该类 recall 下降，macroF1 会落在 [0,1)。它仍会虚高且跨划分
+    # 不可比，**选模与汇总都必须排除**。
     degen = {"val": rsdata.attribute_degenerate(coco, sp["val"]),
              "test": rsdata.attribute_degenerate(coco, sp["test"])}
     degen_val = {t[0] for t in degen["val"]}
@@ -285,13 +278,18 @@ def train_attr(a, seed):
         return r
 
     def attr_macro_f1(res, exclude=()):
-        """跨属性平均 macroF1，排除在该 split 内退化成常量的属性。
+        """跨属性平均 macroF1，排除退化属性与「评估上只剩单一类」的属性。
 
-        **不要叫 macro_f1** —— 模块级已从 common 导入同名函数（逐类 F1），
-        嵌套函数会把它遮蔽，evaluate() 里那 3 参调用会 TypeError。
+        排除两类：
+          * exclude：GT 在 split 内只有一个取值（attribute_degenerate）；
+          * len(classes_present) < 2：词表外取值被 AttrDS 映成 -1 后，实际进入
+            评估的 GT 只剩一类 —— 这时常数预测也能拿 macroF1=1，必须排除。
+        macroF1 本身仍用 common.macro_f1（只在 GT 出现类上平均）。
+        **不要叫 macro_f1** —— 模块级已从 common 导入同名函数，嵌套函数会遮蔽它。
         """
         vals = [res[t]["macroF1"] for t in res
-                if t not in exclude and res[t].get("macroF1") is not None]
+                if t not in exclude and res[t].get("macroF1") is not None
+                and len(res[t].get("classes_present") or []) >= 2]
         return float(np.mean(vals)) if vals else None
 
     best = -1.0; hist_out = []
@@ -321,43 +319,36 @@ def train_attr(a, seed):
                 ep, tot / max(1, nb), m, time.time() - t0), flush=True)
     ck = torch.load(a.ckpt, map_location=DEV); net.load_state_dict(ck["model"])
     val_r = evaluate(dlv); test_r = evaluate(dlt)
+    # 另一类不可用属性：词表外 GT 取值被 AttrDS 映成 -1，评估到的 GT 类只剩 1 个。
+    # 与常量属性一起从均值里排除，并逐属性标记，下游按标记显示而不再靠猜。
+    single_val = {t for t, r in val_r.items()
+                  if r.get("n", 0) > 0 and len(r.get("classes_present") or []) < 2}
+    single_test = {t for t, r in test_r.items()
+                   if r.get("n", 0) > 0 and len(r.get("classes_present") or []) < 2}
+    degen_val_all = set(degen_val) | single_val
+    degen_test_all = set(degen_test) | single_test
+    for t, r in val_r.items():
+        r["degenerate"] = t in degen_val_all
+        r["no_data"] = r.get("n", 0) == 0
+        r["single_class_only"] = t in single_val
+    for t, r in test_r.items():
+        r["degenerate"] = t in degen_test_all
+        r["no_data"] = r.get("n", 0) == 0
+        r["single_class_only"] = t in single_test
     res = {"task": "attr", "split": a.split, "seed": seed, "split_seed": a.split_seed,
            "best_val_macroF1": best, "epochs": a.epochs,
            "evaluable_attributes": ev, "degenerate": degen,
-           "degenerate_attributes_val": sorted(degen_val),
-           "degenerate_attributes_test": sorted(degen_test),
+           "degenerate_attributes_val": sorted(degen_val_all),
+           "degenerate_attributes_test": sorted(degen_test_all),
+           "constant_attributes_val": sorted(degen_val),
+           "constant_attributes_test": sorted(degen_test),
+           "single_class_attributes_val": sorted(single_val),
+           "single_class_attributes_test": sorted(single_test),
            "task_values": {k: v["vals"] for k, v in tasks.items()}, "history": hist_out,
            "val": val_r, "test": test_r,
-           "val_macroF1": attr_macro_f1(val_r, degen_val),
-           "test_macroF1": attr_macro_f1(test_r, degen_test)}
+           "val_macroF1": attr_macro_f1(val_r, degen_val_all),
+           "test_macroF1": attr_macro_f1(test_r, degen_test_all)}
     return res
-
-
-def class_weights(hist, n_cls, mode):
-    """类别权重。
-
-    none   : 全 1（真正的「不加权」；背景也 1，不搞 w[0]=0.05 那套隐式加权）
-    median : median-frequency balancing
-    sqrt   : 1/sqrt(freq)，v2 实测最好
-
-    **没有 stuff_idx 参数**：--ignore-stuff 是通过 valid 掩膜把 ignore_region
-    整块排除，不是把它的权重设成 0（设 0 会留一个永远不训练的死通道）。
-    """
-    if mode == "none":
-        w = np.ones(n_cls)
-    else:
-        freq = hist / max(1, hist.sum())
-        if mode == "median":
-            med = np.median(freq[freq > 0])
-            w = np.where(freq > 0, med / np.maximum(freq, 1e-9), 0.0)
-            w = np.clip(w, 0.05, 10.0)
-        elif mode == "sqrt":
-            w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
-            w = w / max(1e-9, w[freq > 0].mean())
-            w = np.clip(w, 0.05, 10.0)
-        else:
-            raise ValueError(mode)
-    return w / max(1e-9, w.sum()) * n_cls
 
 
 def main():
@@ -415,7 +406,8 @@ def main():
         agg["val_macroF1"] = ms([(r.get("val_macroF1") if r.get("val_macroF1") is not None
                                   else r.get("best_val_macroF1")) for r in runs])
         agg["test_macroF1"] = ms([r.get("test_macroF1") for r in runs])
-    json.dump(agg, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with io.open(a.out, "w", encoding="utf-8") as f:
+        json.dump(agg, f, ensure_ascii=False, indent=1)
     print("  == %s/%s seeds=%s split_seed=%d ==" % (a.task, a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1",
               "val_bF1_tol2", "test_bF1_tol2", "val_macroF1", "test_macroF1"):

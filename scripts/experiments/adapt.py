@@ -40,7 +40,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
-from common import SegDS, IoUAccumulator, boundary_f1, CORE_CLASSES, seg_label_map
+from common import (SegDS, IoUAccumulator, boundary_f1, class_weights,
+                    CORE_CLASSES, seg_label_map)
 from rsmodel import UNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -150,12 +151,8 @@ def main():
         cw = torch.tensor([1.0, 3.0], dtype=torch.float32, device=DEV)
     else:
         hist = np.bincount(labs[tr_idx][valid_tr].ravel(), minlength=n_cls).astype(np.float64)
-        freq = hist / max(1, hist.sum())
-        w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
-        w = w / max(1e-9, w[freq > 0].mean())
-        # 与 run.py / run_mt.py 一致地裁剪，否则稀疏头权重会被顶到几十倍
-        w = np.clip(w, 0.05, 10.0)
-        cw = torch.tensor(w / w.sum() * n_cls, dtype=torch.float32, device=DEV)
+        w = class_weights(hist, n_cls, "sqrt")     # 与 run.py / run_mt.py 共用同一公式
+        cw = torch.tensor(w, dtype=torch.float32, device=DEV)
 
     def new_net():
         return UNet(n_cls, base=a.base).to(DEV)
@@ -205,17 +202,18 @@ def main():
             if k > len(ft_pool):
                 print("  skip k=%d > ft_pool=%d" % (k, len(ft_pool)), flush=True)
                 continue
+            # k=1 时 BatchNorm 收到单样本会崩（bs 降到 1 也救不了）：整档跳过并说明，
+            # 不要静默产 NaN，也不要放进内层循环重复打印 N 次。
+            if k < 2:
+                print("  skip k=%d (< 2：BatchNorm 需要 >= 2 个样本)" % k, flush=True)
+                continue
+            pool = ft_pool[:]
+            random.Random(sd * 1000 + k).shuffle(pool)
             for lr in ft_lrs:
                 for ep in ft_eps:
                     net.load_state_dict(base_state)
-                    pool = ft_pool[:]
-                    random.Random(sd * 1000 + k).shuffle(pool)
-                    # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序
-                    # k=1 时 BatchNorm 收到单样本会崩（bs 降到 1 也救不了）。
-                    # 直接跳过并说明，不要静默产出 NaN。
-                    if k < 2:
-                        print("  skip k=%d (< 2：BatchNorm 需要 >= 2 个样本)" % k, flush=True)
-                        continue
+                    # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序；
+                    # 同一 k 下各 (lr, ep) 必须用同一批少样本。
                     # **exclude 必须带上**：少样本微调同样不能把邻标本/比例尺
                     # 当负样本学（v5 漏了这一处，src/d_fe/d_te 都带了）。
                     sub = SegDS(imgs, labs, masks, ids, set(pool[:k]),
@@ -249,6 +247,7 @@ def main():
         # 以前靠 "zero_shot" in d 判断，v5 改了输出结构后就失效了。
         "kind": "adapt",
         "task": a.task, "seeds": seeds, "split_seed": a.split_seed,
+        "dedup": not a.no_dedup,
         "epochs": a.epochs, "source": "xy2022",
         "ft_pool": "xiao2021(按标本切一半)", "ft_eval": "xiao2021(另一半)",
         "test": "xiao2017",
@@ -270,7 +269,8 @@ def main():
             "ft_lr": sorted({b["ft_lr"] for b in rows}),
             "ft_epochs": sorted({b["ft_epochs"] for b in rows}),
         }
-    json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with io.open(a.out, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
     print("== adapt/%s seeds=%s split_seed=%d ==" % (a.task, seeds, a.split_seed))
     for k in ("zero_shot_ft_eval", "zero_shot_test"):
         if out[k]:

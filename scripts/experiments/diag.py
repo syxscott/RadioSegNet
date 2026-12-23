@@ -15,6 +15,8 @@ import rsdata
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--size", type=int, default=256)
+    ap.add_argument("--split-seed", type=int, default=20261223,
+                    help="划分种子（必须与 run.py/run_mt.py/adapt.py 的 --split-seed 一致）")
     ap.add_argument("--no-dedup", action="store_true",
                     help="literature 划分下保留与 val/test 重复标本的面板（默认剔除）")
     ap.add_argument("--out", default="results/diag.json")
@@ -24,13 +26,14 @@ def main():
     names = rsdata.class_names(coco)
     imgs, multi, masks, ids = rsdata.prepare(a.size)
     idpos = {v: i for i, v in enumerate(ids)}
-    out = {"size": a.size, "class_names": names, "splits": {}}
+    out = {"size": a.size, "split_seed": a.split_seed, "dedup": not a.no_dedup,
+           "class_names": names, "splits": {}}
 
     for mode in ("literature", "plateheldout", "specimen"):
         if mode == "specimen":
-            sp = rsdata.specimen_groups(coco, seed=20261223)
+            sp = rsdata.specimen_groups(coco, seed=a.split_seed)
         else:
-            sp = rsdata.split_ids(coco, mode, seed=20261223, dedup=not a.no_dedup)
+            sp = rsdata.split_ids(coco, mode, seed=a.split_seed, dedup=not a.no_dedup)
         d = {}
         for nm in ("train", "val", "test"):
             pos = [idpos[v] for v in sp[nm]]
@@ -69,7 +72,8 @@ def main():
     out["shell_boundary_line_width_by_source"] = lw
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    with io.open(a.out, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
     print(json.dumps(out, ensure_ascii=False, indent=1)[:4000])
 
 

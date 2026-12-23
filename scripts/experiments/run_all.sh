@@ -42,6 +42,16 @@ run_one() {
   fi
 }
 
+run_bg() {
+  # mt/adapt 共用：后台跑，日志落 logs/<name>.log，打印 done/FAIL（与 run_one 一致）
+  local name="$1"; shift
+  if "$@" > "logs/${name}.log" 2>&1; then
+    echo "done ${name}"
+  else
+    echo "FAIL ${name}  (见 logs/${name}.log)"
+  fi
+}
+
 queue=()
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "seg" ]; then
   queue+=("seg|literature|--class-weight sqrt --ignore-stuff|")
@@ -78,9 +88,9 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "mt" ]; then
   echo "=== 多头（按 task_group 拆头）==="
   MT_FORCE=""; [ "$FORCE" = "1" ] && MT_FORCE="--force"
   for split in plateheldout specimen; do
-    python3 run_mt.py --split "$split" --seeds "$SEEDS" --split-seed "$SPLIT_SEED" \
-      --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" $MT_FORCE \
-      --out "results/mt_${split}.json" > "logs/mt_${split}.log" 2>&1 &
+    run_bg "mt_${split}" python3 run_mt.py --split "$split" --seeds "$SEEDS" \
+      --split-seed "$SPLIT_SEED" --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
+      $MT_FORCE $DEDUP_FLAG --out "results/mt_${split}.json" &
   done
   wait
 fi
@@ -89,10 +99,10 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "adapt" ]; then
   echo "=== 域适应 ==="
   AD_FORCE=""; [ "$FORCE" = "1" ] && AD_FORCE="--force"
   for task in seg boundary; do
-    python3 adapt.py --task "$task" --shots 0,4,8,16,32 \
+    run_bg "adapt_${task}" python3 adapt.py --task "$task" --shots 0,4,8,16,32 \
       --ft-lr 2e-4,1e-3 --ft-epochs 5,10 --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
-      --seeds "$SEEDS" --split-seed "$SPLIT_SEED" $AD_FORCE \
-      --out "results/adapt_${task}.json" > "logs/adapt_${task}.log" 2>&1 &
+      --seeds "$SEEDS" --split-seed "$SPLIT_SEED" $AD_FORCE $DEDUP_FLAG \
+      --out "results/adapt_${task}.json" &
   done
   wait
 fi
@@ -100,6 +110,8 @@ fi
 echo "=== 诊断与汇总 ==="
 # diag 必须收到同一个 --size：它统计的是 letterbox 后的像素占比，
 # 用默认 256 而实验跑 512 时，class_pixel_pct 与实验结果对不上。
-python3 diag.py --size "$SIZE" --out results/diag.json > logs/diag.log 2>&1
+# --split-seed / $DEDUP_FLAG 必须与上面各任务一致：diag 统计的是同一套划分。
+python3 diag.py --size "$SIZE" --split-seed "$SPLIT_SEED" $DEDUP_FLAG \
+  --out results/diag.json > logs/diag.log 2>&1
 python3 summarize.py --dir results --out results/report.md
 echo "ALL DONE"

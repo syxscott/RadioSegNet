@@ -2,7 +2,7 @@
 """实验公共模块：编解码 / 指标 / 数据集 / letterbox。
 
 **为什么要抽出来**：v2 之前 `decode_rle`/`decode_poly` 在 ann_norm.py 与 rsdata.py 各一份，
-`boundary_f1` 在 run.py / run_mt.py / adapt.py 各一份，`iou_table`/`iou_dice` 三处重复，
+`boundary_f1` 在 run.py / run_mt.py / adapt.py 各一份，逐图 IoU 口径三处重复，
 `SegDS` 在 run.py 与 adapt.py 重名定义。只要改了一处的容差或 ignore 逻辑而漏改另外两处，
 三组实验的横向对比就会静默失效。现在统一从这里导入。
 
@@ -107,41 +107,6 @@ def letterbox_mask(arr, size):
 
 
 # ------------------------------------------------------------------ 指标
-def iou_table(pred, gt, n_cls, valid=None):
-    """逐类 IoU / Dice / 是否出现。valid 为 False 的像素不参与。"""
-    if valid is not None:
-        pred = np.where(valid, pred, -1)
-        gt = np.where(valid, gt, -1)
-    inter = np.zeros(n_cls); union = np.zeros(n_cls); dice_d = np.zeros(n_cls)
-    p = pred.ravel(); g = gt.ravel()
-    for c in range(n_cls):
-        pm = p == c; gm = g == c
-        i = np.logical_and(pm, gm).sum(); u = np.logical_or(pm, gm).sum()
-        inter[c] = i; union[c] = u
-        # GT 与预测都没有该类时，Dice 必须记 nan 而不是 0 ——
-        # 否则某类只在 10% 的图里出现时，即使 100% 预测正确，报告 Dice 上限也只有 0.10。
-        denom = pm.sum() + gm.sum()
-        dice_d[c] = (2.0 * i / denom) if denom > 0 else np.nan
-    iou = np.where(union > 0, inter / np.maximum(union, 1), np.nan)
-    present = np.array([np.any(gt == c) for c in range(n_cls)])
-    return iou, dice_d, present
-
-
-def iou_dice(pred, gt, n_cls, valid=None):
-    """逐类 (IoU, Dice) 列表，GT 中不存在的类给 (nan, nan)。"""
-    if valid is not None:
-        pred = np.where(valid, pred, -1)
-        gt = np.where(valid, gt, -1)
-    out = []
-    for c in range(1, n_cls):
-        pm = pred == c; gm = gt == c
-        if not gm.any():
-            out.append((np.nan, np.nan)); continue
-        i = np.logical_and(pm, gm).sum(); u = np.logical_or(pm, gm).sum()
-        out.append((i / max(1, u), 2.0 * i / max(1, pm.sum() + gm.sum())))
-    return out
-
-
 def boundary_f1(pred_bin, gt_bin, tol=1, valid=None):
     """容差边界 F1：预测与 GT 各膨胀 tol 像素后匹配。
 
@@ -181,13 +146,42 @@ def seg_label_map(multi_i, names, include_stuff):
     return out, classes
 
 
+def class_weights(hist, n_cls, mode="sqrt"):
+    """类别权重（run.py / run_mt.py / adapt.py **共用一套公式**，避免三处漂移）。
+
+    hist : 长度 n_cls 的像素计数（必须来自**最终有效区**：masks 去掉补零区，
+           有 --ignore-stuff 时再扣掉 ignore_region）
+    mode : none   -> 全 1（真正的不加权，背景也是 1）
+           median -> median-frequency balancing（med/freq，仅 freq>0）
+           sqrt   -> 1/sqrt(freq)，按 freq>0 的均值归一后再裁剪
+    返回值归一化到总和 = n_cls（与均匀权重的总体尺度一致）。
+    """
+    hist = np.asarray(hist, dtype=np.float64)
+    if mode == "none":
+        w = np.ones(n_cls, dtype=np.float64)
+    else:
+        freq = hist / max(1.0, hist.sum())
+        if mode == "median":
+            pos = freq > 0
+            med = float(np.median(freq[pos])) if pos.any() else 0.0
+            w = np.where(pos, med / np.maximum(freq, 1e-9), 0.0)
+        elif mode == "sqrt":
+            w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
+            w = w / max(1e-9, w[freq > 0].mean())
+        else:
+            raise ValueError(mode)
+        # 与 v2-v5 保持一致：clip 会把 freq==0 的类从 0 抬到 0.05
+        w = np.clip(w, 0.05, 10.0)
+    return w / max(1e-9, w.sum()) * n_cls
+
+
 # ------------------------------------------------------------------ 指标（全局累计）
 class IoUAccumulator:
     """**全数据集像素级累计** IoU / Dice（语义分割的标准口径）。
 
     为什么不用逐图均值：逐图平均会让「只在 10% 的图里出现的类」被另外 90% 的
     空图稀释 —— 空图上 GT 为空但模型误报 1 px 时，逐图 IoU 记 0 并参与平均，
-    把稀疏类的 IoU 压低数倍；而 iou_dice 在空图上直接返回 nan，又完全不惩罚
+    把稀疏类的 IoU 压低数倍；而逐图逐类 IoU 在空图上直接返回 nan，又完全不惩罚
     假阳性。两套口径互相矛盾，横向对比就失效了。
 
     正确做法：整个 split 累加 total_inter / total_union / total_pred / total_gt，
@@ -349,11 +343,12 @@ class AttrDS:
                 # 否则 50% 的样本被人为标成相反类（v2 的 macroF1 卡在 0.5094 就是它）。
                 if "dorsal_side" in self.tasks and y["dorsal_side"] >= 0:
                     vals = self.tasks["dorsal_side"]["vals"]
-                    if "L" in vals and "R" in vals:
+                    cur = vals[y["dorsal_side"].item()]
+                    # 只翻明确的对侧；"unknown" 等非 L/R 取值保持不变（否则会被错翻成 L）
+                    swap = {"L": "R", "R": "L"}.get(cur)
+                    if swap is not None and swap in self.tasks["dorsal_side"]["map"]:
                         y["dorsal_side"] = torch.tensor(
-                            self.tasks["dorsal_side"]["map"][
-                                "R" if vals[y["dorsal_side"].item()] == "L" else "L"],
-                            dtype=torch.long)
+                            self.tasks["dorsal_side"]["map"][swap], dtype=torch.long)
             if random.random() < 0.5:
                 x = torch.flip(x, [1]); v = torch.flip(v, [0])
             b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
