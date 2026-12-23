@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 import rsdata
-from common import iou_table, boundary_f1, REPO_ROOT
+from common import iou_table, boundary_f1, IoUAccumulator, REPO_ROOT
 from rsmodel import MultiHeadUNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -94,10 +94,20 @@ def main():
 
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
     imgs, multi, masks, ids = rsdata.prepare(a.size)
-    # 每个头的标签图从**逐类栈**直接切，不经过单通道
-    head_labs = {h: np.stack([rsdata.head_maps(multi[i], names, HEADS)[h]
-                              for i in range(len(ids))]) for h in HEADS}
+    # 每个头的标签图从**逐类栈**直接切，不经过单通道。
+    # 一次算完所有头（v3 是每张图调 6 次 head_maps、每次丢 5 个头）。
+    head_labs = {h: [] for h in HEADS}
+    for i in range(len(ids)):
+        hm = rsdata.head_maps(multi[i], names, HEADS)
+        for h in HEADS:
+            head_labs[h].append(hm[h])
+    head_labs = {h: np.stack(v) for h, v in head_labs.items()}
     heads = {h: len(v) + 1 for h, v in HEADS.items()}
+    # core 头里 ignore_region 像素是背景（0），会被当负样本训练。
+    # 邻标本/比例尺/文字不该参与 core 的损失，所以 core 头单独 mask 掉它们。
+    stuff_mask = multi[:, names.index("ignore_region")]
+    head_valid = {h: masks for h in HEADS}
+    head_valid["core"] = masks & (~stuff_mask)
 
     seeds = [int(s) for s in a.seeds.split(",")]
     runs = []
@@ -121,7 +131,9 @@ def main():
             freq = hist / max(1, hist.sum())
             w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
             w = w / max(1e-9, w[freq > 0].mean())
-            w = np.clip(w, 0.05, 10.0); w[0] = 0.05
+            # 不要把 w[0] 硬编码成 0.05 —— 对二分类/稀疏头会把前景权重顶到
+            # 背景的几十倍（line/region 头实测 200 倍），模型大面积误报。
+            w = np.clip(w, 0.05, 10.0)
             cw[h] = torch.tensor(w / w.sum() * heads[h], dtype=torch.float32, device=DEV)
 
         net = MultiHeadUNet(heads, base=a.base).to(DEV)
@@ -129,7 +141,9 @@ def main():
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs)
 
         def evaluate(loader, tol=1):
-            net.eval(); acc = {h: [] for h in heads}; bf = []
+            net.eval()
+            acc = {h: IoUAccumulator(heads[h]) for h in heads}
+            bf = []
             with torch.no_grad():
                 for x, y, v in loader:
                     x = x.to(DEV)
@@ -139,7 +153,7 @@ def main():
                     for h in heads:
                         p = o[h].float().argmax(1).cpu().numpy(); g = y[h].numpy()
                         for a_, b_, v_ in zip(p, g, vv):
-                            acc[h].append(iou_table(a_, b_, heads[h], valid=v_))
+                            acc[h].add(a_, b_, v_)
                     pb = (o["boundary"].float().argmax(1) > 0).cpu().numpy().astype(np.uint8)
                     gb = y["boundary"].numpy().astype(np.uint8)
                     for a_, b_, v_ in zip(pb, gb, vv):
@@ -147,19 +161,17 @@ def main():
                             bf.append(boundary_f1(a_, b_, tol, valid=v_)[0])
             res = {}
             for h in heads:
-                arr = np.array(acc[h], dtype=np.float64)
-                if arr.ndim != 3:
-                    continue
-                # arr 形状 (N, 3, n_cls)：第 1 维是 [iou, dice, present]
-                iou = np.nanmean(arr[:, 0, :], 0)
-                dice = np.nanmean(arr[:, 1, :], 0)
-                pres = np.any(arr[:, 2, :] > 0, 0)
+                iou, dice, pres = acc[h].result()
                 fg = [c for c in range(1, heads[h]) if pres[c]]
-                res[h] = {"mIoU": round(float(np.nanmean([iou[c] for c in fg])), 4) if fg else 0.0,
+                # 空头记 None 而不是 0.0 —— 否则 literature 的 xiao2017 test 上
+                # zone/line 全空，会被当成 0 拉低总 mIoU。
+                res[h] = {"mIoU": (round(float(np.nanmean([iou[c] for c in fg])), 4)
+                                   if fg else None),
                           "per_class": {HEADS[h][c - 1]: (None if np.isnan(iou[c])
                                                           else round(float(iou[c]), 4))
                                         for c in range(1, heads[h])}}
-            res["mIoU"] = round(float(np.mean([res[h]["mIoU"] for h in heads if h in res])), 4)
+            vals = [res[h]["mIoU"] for h in heads if res[h]["mIoU"] is not None]
+            res["mIoU"] = round(float(np.mean(vals)), 4) if vals else None
             res["boundary_F1_tol%d" % tol] = round(float(np.mean(bf)), 4) if bf else 0.0
             return res
 

@@ -59,7 +59,12 @@ def prepare(size, force=False):
     if key in _CACHE:
         return _CACHE[key]
     os.makedirs(CACHE_DIR, exist_ok=True)
-    cache = os.path.join(CACHE_DIR, "cache_%s_%d.npz" % (CACHE_SCHEMA, size))
+    # 缓存名里带 annotations.json 的短哈希：重建数据集后旧缓存自动失效，
+    # 不会静默读到上一版（v3 曾因 9940 -> 9950 而读到旧缓存）。
+    import hashlib
+    _ann = os.path.join(DATASET, "annotations.json")
+    _h = hashlib.sha256(open(_ann, "rb").read()).hexdigest()[:10] if os.path.exists(_ann) else "noann"
+    cache = os.path.join(CACHE_DIR, "cache_%s_%d_%s.npz" % (CACHE_SCHEMA, size, _h))
     if os.path.exists(cache) and not force:
         z = np.load(cache)
         _CACHE[key] = (z["imgs"], z["multi"], z["masks"], list(z["ids"]))
@@ -80,6 +85,17 @@ def prepare(size, force=False):
             m[idx[a["category_id"]]] |= (ann_to_mask(a["segmentation"], H, W) > 0)
         m = np.stack([letterbox(m[c].astype(np.uint8), size, fill=0, is_label=True) > 0
                       for c in range(len(cats))])
+        # **边界必须在 letterbox 之后重算**：原始分辨率下 1 px 宽的 shell_boundary
+        # 用 NEAREST 缩到 256（xiao2021 约 1/4 尺度）会丢 3/4 像素、碎成离散点；
+        # 而 xy2022 原图只有 150-200 px，缩到 256 反而是放大。跨来源对比会失真。
+        # 改成「shell 先 letterbox，再在 256 上做 3x3 腐蚀取壳壁带」，
+        # 三个来源在模型输入分辨率下都是连续的 1 px 边界。
+        import cv2
+        # m 的第 1 维就是 cats 的顺序，直接用位置索引（不要再过 idx，那是 category_id -> 位置）
+        _names = [c["name"] for c in cats]
+        sh = m[_names.index("shell")].astype(np.uint8)
+        er = cv2.erode(sh, np.ones((3, 3), np.uint8))
+        m[_names.index("shell_boundary")] = (sh & (1 - er)) > 0
         with Image.open(os.path.join(DATASET, im["file_name"])) as f:
             g0 = np.asarray(f.convert("L"))
         pad = letterbox_mask(g0, size)
@@ -103,10 +119,13 @@ def to_single(multi_i, names, classes, priority=None):
     order = priority if priority is not None else (
         [c for c in ["ignore_region"] if c in classes] +
         [c for c in classes if c != "ignore_region"])
+    # **写局部类号（1..len(classes)），不是全局类号**。
+    # 写全局号的话，传 zone 4 类会写出 14..17，n_cls=5 的 cross_entropy 直接 CUDA 越界。
+    local = {cname: i + 1 for i, cname in enumerate(classes)}
     for cname in order:
-        if cname not in classes:
+        if cname not in local:
             continue
-        out[multi_i[names.index(cname)]] = names.index(cname) + 1
+        out[multi_i[names.index(cname)]] = local[cname]
     return out
 
 

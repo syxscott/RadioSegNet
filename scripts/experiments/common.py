@@ -164,6 +164,50 @@ def boundary_f1(pred_bin, gt_bin, tol=1, valid=None):
     return 2 * prec * rec / max(1e-9, prec + rec), prec, rec
 
 
+# ------------------------------------------------------------------ 指标（全局累计）
+class IoUAccumulator:
+    """**全数据集像素级累计** IoU / Dice（语义分割的标准口径）。
+
+    为什么不用逐图均值：逐图平均会让「只在 10% 的图里出现的类」被另外 90% 的
+    空图稀释 —— 空图上 GT 为空但模型误报 1 px 时，逐图 IoU 记 0 并参与平均，
+    把稀疏类的 IoU 压低数倍；而 iou_dice 在空图上直接返回 nan，又完全不惩罚
+    假阳性。两套口径互相矛盾，横向对比就失效了。
+
+    正确做法：整个 split 累加 total_inter / total_union / total_pred / total_gt，
+    最后统一算 IoU = inter/union、Dice = 2*inter/(pred+gt)。
+    """
+
+    def __init__(self, n_cls):
+        self.n_cls = n_cls
+        self.inter = np.zeros(n_cls, dtype=np.float64)
+        self.union = np.zeros(n_cls, dtype=np.float64)
+        self.pred = np.zeros(n_cls, dtype=np.float64)
+        self.gt = np.zeros(n_cls, dtype=np.float64)
+
+    def add(self, p, g, valid=None):
+        p = np.asarray(p).ravel(); g = np.asarray(g).ravel()
+        if valid is not None:
+            v = np.asarray(valid).ravel()
+            p = p[v]; g = g[v]
+        for c in range(self.n_cls):
+            pm = p == c; gm = g == c
+            self.inter[c] += np.logical_and(pm, gm).sum()
+            self.union[c] += np.logical_or(pm, gm).sum()
+            self.pred[c] += pm.sum(); self.gt[c] += gm.sum()
+
+    def result(self):
+        iou = np.where(self.union > 0, self.inter / np.maximum(self.union, 1), np.nan)
+        denom = self.pred + self.gt
+        dice = np.where(denom > 0, 2.0 * self.inter / np.maximum(denom, 1), np.nan)
+        present = self.gt > 0
+        return iou, dice, present
+
+    def miou(self, skip=()):
+        iou, _, present = self.result()
+        idx = [c for c in range(1, self.n_cls) if present[c] and c not in skip]
+        return float(np.nanmean([iou[c] for c in idx])) if idx else 0.0
+
+
 # ------------------------------------------------------------------ 数据集
 class SegDS:
     """分割数据集。返回 (x, y, valid)；valid 标出 letterbox 补零区。"""
@@ -194,6 +238,9 @@ class SegDS:
                 v = torch.rot90(v, k_, [0, 1])
             b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
             x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
+            # 亮度/对比度抖动会把补零区从 0 抬成随机灰度，而验证/测试时补零区恒为 0。
+            # 必须重新清零，否则训练/评估分布不一致。
+            x = x * v.unsqueeze(0).float()
         return x, y, v
 
 
@@ -214,17 +261,27 @@ class AttrDS:
         i = self.idx[k]; r = self.rows[i]
         x = torch.from_numpy(self.imgs[i]).float().unsqueeze(0) / 255.0
         v = torch.from_numpy(self.masks[i]).bool()
-        if self.augment:
-            # 翻转必须同步作用到 valid 掩膜，否则补零区位置与图像对不上
-            if random.random() < 0.5:
-                x = torch.flip(x, [2]); v = torch.flip(v, [1])
-            if random.random() < 0.5:
-                x = torch.flip(x, [1]); v = torch.flip(v, [0])
-            b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
-            x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
         # 词表的键是 str（run.py 用 str(r[t]) 建的），而 r[t] 可能是 Python bool，
         # 直接 .get(True) 恒返回 -1 —— 必须 str() 一下。
         y = {t: torch.tensor(self.tasks[t]["map"].get(str(r[t]), -1)
                              if r[t] is not None else -1, dtype=torch.long)
              for t in self.tasks}
+        if self.augment:
+            # 翻转必须同步作用到 valid 掩膜，否则补零区位置与图像对不上
+            if random.random() < 0.5:
+                x = torch.flip(x, [2]); v = torch.flip(v, [1])
+                # 水平翻转后背侧左右互换：dorsal_side 的 L/R 标签必须同步交换，
+                # 否则 50% 的样本被人为标成相反类（v2 的 macroF1 卡在 0.5094 就是它）。
+                if "dorsal_side" in self.tasks and y["dorsal_side"] >= 0:
+                    vals = self.tasks["dorsal_side"]["vals"]
+                    if "L" in vals and "R" in vals:
+                        y["dorsal_side"] = torch.tensor(
+                            self.tasks["dorsal_side"]["map"][
+                                "R" if vals[y["dorsal_side"].item()] == "L" else "L"],
+                            dtype=torch.long)
+            if random.random() < 0.5:
+                x = torch.flip(x, [1]); v = torch.flip(v, [0])
+            b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
+            x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
+            x = x * v.unsqueeze(0).float()
         return x, y, v

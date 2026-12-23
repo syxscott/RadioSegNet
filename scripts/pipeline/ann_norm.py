@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """标注规范化：修掉本轮实验暴露出的三类标注缺陷。
 
-  1. merge_multi_instance —— 把违反「1 per specimen」的类（shell / apical_portion /
-     aperture）在同一面板内的多条标注合并成一条（掩膜并集）。
-     实测：shell 有 12 个面板 2 条、1 个面板 4 条；aperture 有 10 个面板 2 条。
+  1. merge_multi_instance —— 把违反「1 per specimen」的类（**只有 shell / apical_portion**）
+     在同一面板内的多条标注合并成一条（掩膜并集）。
+     实测：xiao2021 有 13 个面板 shell 是 2-4 条、1 个面板 apical_portion 2 条。
+     **aperture 不合并** —— 手册 §4.6 规定其实例数为 0-2
+     （Takemura 1999 记录 Follicucullus 有两个开口），xy2022 那 10 个面板的
+     2 条 aperture 是合法的，保留。
   2. recompute_boundary —— 用**统一口径**重算 shell_boundary：
      boundary = shell & ~erode(shell, 3x3)，即 1 px 宽的壳壁带。
      实测三个来源线宽差三个数量级（xy2022 2588 px/面板、xiao2017 1015、xiao2021 0.4），

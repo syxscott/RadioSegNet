@@ -108,26 +108,34 @@ def main():
                       num_workers=4, persistent_workers=True)
 
     tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
-    hist = np.bincount(labs[tr_idx][masks[tr_idx]].ravel(), minlength=n_cls).astype(np.float64)
-    freq = hist / max(1, hist.sum())
-    w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
-    w = w / max(1e-9, w[freq > 0].mean())
-    w = np.clip(w, 0.05, 10.0); w[0] = 0.05
-    cw = torch.tensor(w / w.sum() * n_cls, dtype=torch.float32, device=DEV)
+    if a.task == "boundary":
+        # 边界是二分类，用与 run.py 的 train_boundary 一致的 [1.0, 3.0]。
+        # 不能套 sqrt 权重：二分类下前景占比约 4%，sqrt 会把正样本顶到背景的几十倍。
+        cw = torch.tensor([1.0, 3.0], dtype=torch.float32, device=DEV)
+    else:
+        hist = np.bincount(labs[tr_idx][masks[tr_idx]].ravel(), minlength=n_cls).astype(np.float64)
+        freq = hist / max(1, hist.sum())
+        w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
+        w = w / max(1e-9, w[freq > 0].mean())
+        # 不要硬编码 w[0] = 0.05 —— 那会把前景权重顶到背景的几十倍
+        cw = torch.tensor(w / w.sum() * n_cls, dtype=torch.float32, device=DEV)
 
     def new_net():
         return UNet(n_cls, base=a.base).to(DEV)
 
     def fit(net, ds, epochs, lr):
-        # BatchNorm 收到 1 个样本会崩：把 bs 降到能整除 len(ds) 的值
+        # BatchNorm 收到 1 个样本会崩：把 bs 降到能整除 len(ds) 的值。
+        # **不要 drop_last** —— k=16/32 时 drop_last 会丢掉 25% 的少样本。
         n = len(ds)
-        bs = a.bs
+        bs = min(a.bs, n)
         while bs > 1 and n % bs == 1:
             bs -= 1
         opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
         sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
-        dl = DataLoader(ds, batch_size=bs, shuffle=True, num_workers=4,
-                        drop_last=(n >= bs), persistent_workers=True)
+        # 小样本（k <= 32）用 num_workers=0：反复拉起销毁 64 个工作进程既慢又易漏句柄
+        nw = 0 if n <= 64 else 4
+        dl = DataLoader(ds, batch_size=bs, shuffle=True, num_workers=nw,
+                        drop_last=False, persistent_workers=(nw > 0))
         for _ in range(epochs):
             net.train()
             for x, y, v in dl:

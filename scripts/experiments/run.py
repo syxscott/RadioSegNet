@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
-from common import SegDS, AttrDS, iou_table, boundary_f1, REPO_ROOT
+from common import SegDS, AttrDS, iou_table, boundary_f1, IoUAccumulator, REPO_ROOT
 from rsmodel import UNet, AttrNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -60,11 +60,19 @@ def train_seg(a, seed):
     imgs, multi, masks, ids = rsdata.prepare(a.size)
     sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
         else rsdata.specimen_groups(coco, seed=a.split_seed)
-    labs = np.stack([seg_label_map(multi[i], names, not a.ignore_stuff)[0]
+    # --ignore-stuff 的语义：ignore_region **既不当类、也不当背景**，
+    # 而是从有效区里整块 mask 掉（否则它会被当成背景负样本，逼模型把邻标本判成非壳体）。
+    include_stuff = not a.ignore_stuff
+    labs = np.stack([seg_label_map(multi[i], names, include_stuff)[0]
                      for i in range(len(ids))])
-    classes = seg_label_map(multi[0], names, not a.ignore_stuff)[1]
+    classes = seg_label_map(multi[0], names, include_stuff)[1]
     n_cls = len(classes) + 1
-    stuff_idx = classes.index("ignore_region") + 1 if (not a.ignore_stuff and "ignore_region" in classes) else None
+    stuff_idx = classes.index("ignore_region") + 1 if include_stuff else None
+
+    if a.ignore_stuff:
+        # 把 ignore_region 像素从有效区里扣掉
+        stuff_mask = multi[:, names.index("ignore_region")]
+        masks = masks & (~stuff_mask)
 
     tr = SegDS(imgs, labs, masks, ids, set(sp["train"]), augment=True)
     va = SegDS(imgs, labs, masks, ids, set(sp["val"]))
@@ -85,7 +93,8 @@ def train_seg(a, seed):
     dlt = DataLoader(te, batch_size=a.bs, num_workers=4, persistent_workers=True)
 
     def evaluate(loader):
-        net.eval(); ious = []; dices = []; pres = []
+        net.eval()
+        acc = IoUAccumulator(n_cls)      # 全数据集像素级累计，不是逐图均值
         with torch.no_grad():
             for x, y, v in loader:
                 x = x.to(DEV)
@@ -93,14 +102,8 @@ def train_seg(a, seed):
                     o = net(x)
                 p = o.float().argmax(1).cpu().numpy(); g = y.numpy(); vv = v.numpy()
                 for a_, b_, v_ in zip(p, g, vv):
-                    # --ignore-stuff 时把 stuff 像素从有效区里扣掉，
-                    # 否则模型在 stuff 区的任何预测都会被算成该类的 False Positive
-                    v_eval = v_ if stuff_idx is None else (v_ & (b_ != stuff_idx))
-                    i_, d_, pr = iou_table(a_, b_, n_cls, valid=v_eval)
-                    ious.append(i_); dices.append(d_); pres.append(pr)
-        iou = np.nanmean(np.stack(ious), 0)
-        dice = np.nanmean(np.stack(dices), 0)      # 用 nanmean，空类不参与
-        pres = np.any(np.stack(pres), 0)
+                    acc.add(a_, b_, v_)
+        iou, dice, pres = acc.result()
         if stuff_idx is not None:
             pres[stuff_idx] = False
         return iou, dice, pres

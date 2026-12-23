@@ -55,6 +55,8 @@ def main():
     A("|---|---|---|---|")
     for k in sorted(R):
         d = R[k]
+        if "zero_shot" in d:      # adapt_* 的 task 是 seg/boundary，但不是主表成员
+            continue
         t = d["task"]
         if t == "seg":
             v, te = d.get("val_mIoU"), d.get("test_mIoU")
@@ -76,7 +78,7 @@ def main():
     # 逐类 IoU（seg）
     for k in sorted(R):
         d = R[k]
-        if d.get("task") != "seg" or not d.get("runs"):
+        if "zero_shot" in d or d.get("task") != "seg" or not d.get("runs"):
             continue
         r0 = d["runs"][0]
         A("\n## 2. 语义分割逐类 IoU（%s，seed %s）\n" % (k, r0.get("seed")))
@@ -105,7 +107,7 @@ def main():
     # 边界
     for k in sorted(R):
         d = R[k]
-        if d.get("task") != "boundary":
+        if "zero_shot" in d or d.get("task") != "boundary":
             continue
         A("\n## 4. 边界检测（%s）\n" % k)
         A("| 集合 | 边界F1(tol=1) | 边界F1(tol=2) | Dice | precision | recall |")
@@ -128,7 +130,7 @@ def main():
     # 属性
     for k in sorted(R):
         d = R[k]
-        if d.get("task") != "attr" or not d.get("runs"):
+        if "zero_shot" in d or d.get("task") != "attr" or not d.get("runs"):
             continue
         r0 = d["runs"][0]
         A("\n## 5. 图像级属性（%s，可评估=%s）\n" % (
