@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""少样本域适应实验（v4）。
+"""少样本域适应实验（v5）。
 
 源域 xy2022 预训练 → 目标域 xiao2021 / xiao2017 评测。
 
@@ -18,6 +18,15 @@ xiao2021 按**归一化标本号**切成 ft_pool / ft_eval 两半（各约 44 �
      现在把 bs 降到能整除 k 的值。
   6. **letterbox 补零区 mask 掉**。
 
+**v5 修复**（回应第三轮评审）:
+  7. **逐图均值 -> 全局累计**：seg 原来用 `iou_dice` 逐图算再平均。空图上 GT 为空时
+     `iou_dice` 返回 nan（完全不惩罚假阳性），有图时又被空图稀释 —— 稀疏类被压低数倍。
+     现在用 `IoUAccumulator` 全数据集像素级累计（与 run.py 的 seg 口径一致）。
+  8. **单种子 -> 多种子**：`--seeds 0,1,2`。ft_pool/ft_eval 的切分用 **--split-seed**
+     （与训练种子独立），保证各 seed 评的是同一批图，seed 间的方差不是数据方差。
+  9. **断点跳过**：结果文件已存在时默认跳过，`--force` 重跑。
+ 10. **不再 from run import**：全部走 `common`，避免导入 run.py 时执行 argparse。
+
 **关于验证集泄漏**：源域模型训练是固定 epoch、不做早停、不看 val，
 所以不存在「用 xiao2021 选模再用它评估」的直接泄漏。
 但 `--epochs` 这个超参本身是在 xiao2021 上调出来的（间接泄漏），
@@ -31,25 +40,34 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
-from common import SegDS, iou_dice, boundary_f1, REPO_ROOT
+from common import SegDS, IoUAccumulator, boundary_f1, CORE_CLASSES, seg_label_map
 from rsmodel import UNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def evaluate(net, loader, n_cls, task):
-    net.eval(); ious = []; dices = []; f1s = []
+    """返回 (primary, secondary)。
+
+    seg      : (mIoU, mDice)，**全数据集像素级累计**（IoUAccumulator），
+               不是逐图均值 —— 逐图平均会被空图稀释稀疏类，且完全不惩罚假阳性。
+    boundary : (bF1@tol1, Dice)
+    """
+    net.eval()
+    acc = IoUAccumulator(n_cls) if task != "boundary" else None
+    f1s, dices = [], []
     with torch.no_grad():
-        for x, y, v in loader:
+        for x, y, pad, valid in loader:
             x = x.to(DEV)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                 o = net(x)
-            vv = v.numpy()
+            vv = valid.numpy()
             if task == "boundary":
                 p = (o.float().argmax(1) > 0).cpu().numpy().astype(np.uint8)
                 g = y.numpy().astype(np.uint8)
                 for a_, b_, v_ in zip(p, g, vv):
-                    if b_.sum() == 0: continue
+                    if b_.sum() == 0:
+                        continue
                     pa = np.where(v_, a_, 0); ga = np.where(v_, b_, 0)
                     inter = np.logical_and(pa > 0, ga > 0).sum()
                     dices.append(2.0 * inter / max(1, (pa > 0).sum() + (ga > 0).sum()))
@@ -57,16 +75,16 @@ def evaluate(net, loader, n_cls, task):
             else:
                 p = o.float().argmax(1).cpu().numpy(); g = y.numpy()
                 for a_, b_, v_ in zip(p, g, vv):
-                    r = iou_dice(a_, b_, n_cls, valid=v_)
-                    ious.append([x[0] for x in r]); dices.append([x[1] for x in r])
+                    acc.add(a_, b_, v_)
     if task == "boundary":
         return (float(np.mean(f1s)) if f1s else 0.0,
                 float(np.mean(dices)) if dices else 0.0)
-    arr = np.array(ious, dtype=np.float64); darr = np.array(dices, dtype=np.float64)
-    mi = np.nanmean(arr, 0); md = np.nanmean(darr, 0)
-    pres = ~np.isnan(mi)
-    return (float(np.nanmean(mi[pres])) if pres.any() else 0.0,
-            float(np.nanmean(md[pres])) if pres.any() else 0.0)
+    iou, dice, pres = acc.result()
+    idx = [c for c in range(1, n_cls) if pres[c]]
+    if not idx:
+        return 0.0, 0.0
+    return (float(np.nanmean([iou[c] for c in idx])),
+            float(np.nanmean([dice[c] for c in idx])))
 
 
 def main():
@@ -80,32 +98,45 @@ def main():
     ap.add_argument("--size", type=int, default=256)
     ap.add_argument("--base", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-3)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seeds", default="0", help="训练随机种子，逗号分隔")
+    ap.add_argument("--split-seed", type=int, default=20261223,
+                    help="ft_pool/ft_eval 的切分种子（与训练种子独立，"
+                         "保证各 seed 评的是同一批图）")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--force", action="store_true", help="结果已存在时也重跑")
     a = ap.parse_args()
-    torch.manual_seed(a.seed); np.random.seed(a.seed); random.seed(a.seed)
+    os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    if os.path.exists(a.out) and not a.force:
+        print("skip %s (exists; --force to rerun)" % a.out, flush=True)
+        return
+    seeds = [int(s) for s in a.seeds.split(",") if s.strip() != ""]
 
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
     imgs, multi, masks, ids = rsdata.prepare(a.size)
-    sp = rsdata.split_ids(coco, "literature")
+    # 源域固定用 literature 划分的 train（xy2022），目标域固定 xiao2021 / xiao2017，
+    # 与训练种子无关 —— 否则每个 seed 的源域都不一样，seed 方差里混进了数据方差。
+    sp = rsdata.split_ids(coco, "literature", seed=a.split_seed)
     if a.task == "boundary":
         labs = multi[:, names.index("shell_boundary")].astype(np.uint8)
         n_cls = 2
+        exclude = None
     else:
-        # 域适应沿用 core 6 类（像素级互斥），与 run.py 的 seg 口径一致
-        from run import seg_label_map
+        # 域适应沿用 core 6 类（像素级互斥），与 run.py 的 seg 口径一致。
+        # **ignore_region 必须 mask 掉**，否则少样本微调会把邻标本/比例尺当负样本学。
         labs = np.stack([seg_label_map(multi[i], names, False)[0] for i in range(len(ids))])
-        n_cls = 7
+        n_cls = len(CORE_CLASSES) + 1
+        exclude = multi[:, names.index("ignore_region")]
 
-    ft_pool, ft_eval = rsdata.split_ids_specimen_disjoint(coco, sp["val"], seed=a.seed)
+    # ft_pool / ft_eval 用 split-seed 切，与训练种子无关
+    ft_pool, ft_eval = rsdata.split_ids_specimen_disjoint(coco, sp["val"], seed=a.split_seed)
     print("[adapt/%s] source(xy2022)=%d  ft_pool=%d  ft_eval=%d  test(xiao2017)=%d" % (
-        a.task, len(sp["train"]), len(ft_pool), len(ft_eval), len(sp["test"])))
+        a.task, len(sp["train"]), len(ft_pool), len(ft_eval), len(sp["test"])), flush=True)
 
-    src = SegDS(imgs, labs, masks, ids, set(sp["train"]), augment=True)
-    d_fe = DataLoader(SegDS(imgs, labs, masks, ids, set(ft_eval)), batch_size=a.bs,
-                      num_workers=4, persistent_workers=True)
-    d_te = DataLoader(SegDS(imgs, labs, masks, ids, set(sp["test"])), batch_size=a.bs,
-                      num_workers=4, persistent_workers=True)
+    src = SegDS(imgs, labs, masks, ids, set(sp["train"]), augment=True, exclude=exclude)
+    d_fe = DataLoader(SegDS(imgs, labs, masks, ids, set(ft_eval), exclude=exclude),
+                      batch_size=a.bs, num_workers=4, persistent_workers=True)
+    d_te = DataLoader(SegDS(imgs, labs, masks, ids, set(sp["test"]), exclude=exclude),
+                      batch_size=a.bs, num_workers=4, persistent_workers=True)
 
     tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
     if a.task == "boundary":
@@ -117,7 +148,8 @@ def main():
         freq = hist / max(1, hist.sum())
         w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
         w = w / max(1e-9, w[freq > 0].mean())
-        # 不要硬编码 w[0] = 0.05 —— 那会把前景权重顶到背景的几十倍
+        # 与 run.py / run_mt.py 一致地裁剪，否则稀疏头权重会被顶到几十倍
+        w = np.clip(w, 0.05, 10.0)
         cw = torch.tensor(w / w.sum() * n_cls, dtype=torch.float32, device=DEV)
 
     def new_net():
@@ -138,65 +170,101 @@ def main():
                         drop_last=False, persistent_workers=(nw > 0))
         for _ in range(epochs):
             net.train()
-            for x, y, v in dl:
-                x = x.to(DEV); y = y.to(DEV); v = v.to(DEV)
+            for x, y, pad, valid in dl:
+                x = x.to(DEV); y = y.to(DEV); valid = valid.to(DEV)
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                     o = net(x)
-                    t = torch.where(v, y, torch.full_like(y, -1))
+                    t = torch.where(valid, y, torch.full_like(y, -1))
                     loss = F.cross_entropy(o, t, weight=cw, ignore_index=-1)
                 loss.backward(); opt.step()
             sch.step()
         return net
 
-    res = {"task": a.task, "epochs": a.epochs, "seed": a.seed,
-           "source": "xy2022", "ft_pool": "xiao2021(按标本切一半)",
-           "ft_eval": "xiao2021(另一半)", "test": "xiao2017",
-           "ft_pool_ids": ft_pool, "ft_eval_ids": ft_eval,
-           "shots_are_on": "xiao2021 (88 panels), NOT xiao2017 (22 panels)",
-           "selection_metric": "ft_eval (NOT test)",
-           "zero_shot": {}, "grid": []}
-
-    net = new_net(); t0 = time.time()
-    fit(net, src, a.epochs, a.lr)
-    z_fe = evaluate(net, d_fe, n_cls, a.task)
-    z_te = evaluate(net, d_te, n_cls, a.task)
-    res["zero_shot"] = {"ft_eval": z_fe, "test": z_te}
-    print("  zero-shot: ft_eval=%.4f/%.4f  test=%.4f/%.4f (%.0fs)" % (
-        z_fe[0], z_fe[1], z_te[0], z_te[1], time.time() - t0), flush=True)
-    base_state = {k: v.clone() for k, v in net.state_dict().items()}
-
     ft_lrs = [float(x) for x in a.ft_lr.split(",")]
     ft_eps = [int(x) for x in a.ft_epochs.split(",")]
-    for k in [int(x) for x in a.shots.split(",") if int(x) > 0]:
-        if k > len(ft_pool):
-            print("  skip k=%d > ft_pool=%d" % (k, len(ft_pool)), flush=True)
-            continue
-        for lr in ft_lrs:
-            for ep in ft_eps:
-                net.load_state_dict(base_state)
-                pool = ft_pool[:]
-                random.Random(a.seed * 1000 + k).shuffle(pool)
-                # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序
-                sub = SegDS(imgs, labs, masks, ids, set(pool[:k]), augment=True)
-                fit(net, sub, ep, lr)
-                fe = evaluate(net, d_fe, n_cls, a.task)
-                te = evaluate(net, d_te, n_cls, a.task)
-                res["grid"].append({"k": k, "ft_lr": lr, "ft_epochs": ep,
-                                    "ft_eval": fe, "test": te})
-                print("  k=%2d lr=%.0e ep=%2d: ft_eval=%.4f  test=%.4f" % (
-                    k, lr, ep, fe[0], te[0]), flush=True)
+    runs = []
+    for sd in seeds:
+        torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
+        t0 = time.time()
+        net = new_net()
+        fit(net, src, a.epochs, a.lr)
+        z_fe = evaluate(net, d_fe, n_cls, a.task)
+        z_te = evaluate(net, d_te, n_cls, a.task)
+        print("  [seed %d] zero-shot: ft_eval=%.4f/%.4f  test=%.4f/%.4f (%.0fs)" % (
+            sd, z_fe[0], z_fe[1], z_te[0], z_te[1], time.time() - t0), flush=True)
+        base_state = {k: v.clone() for k, v in net.state_dict().items()}
 
-    # **按 ft_eval 选最优**，再报告该配置的 test —— 不能拿 test 选超参
-    res["best_per_k"] = {}
-    for k in sorted({r["k"] for r in res["grid"]}):
-        rows = [r for r in res["grid"] if r["k"] == k]
-        res["best_per_k"][str(k)] = max(rows, key=lambda r: r["ft_eval"][0])
-    json.dump(res, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    print("  zero-shot test=%.4f" % res["zero_shot"]["test"][0])
-    for k, b in sorted(res["best_per_k"].items(), key=lambda x: int(x[0])):
-        print("  best k=%-3s (lr=%.0e ep=%d) ft_eval=%.4f test=%.4f" % (
-            k, b["ft_lr"], b["ft_epochs"], b["ft_eval"][0], b["test"][0]))
+        grid = []
+        for k in [int(x) for x in a.shots.split(",") if int(x) > 0]:
+            if k > len(ft_pool):
+                print("  skip k=%d > ft_pool=%d" % (k, len(ft_pool)), flush=True)
+                continue
+            for lr in ft_lrs:
+                for ep in ft_eps:
+                    net.load_state_dict(base_state)
+                    pool = ft_pool[:]
+                    random.Random(sd * 1000 + k).shuffle(pool)
+                    # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序
+                    sub = SegDS(imgs, labs, masks, ids, set(pool[:k]), augment=True)
+                    fit(net, sub, ep, lr)
+                    fe = evaluate(net, d_fe, n_cls, a.task)
+                    te = evaluate(net, d_te, n_cls, a.task)
+                    grid.append({"k": k, "ft_lr": lr, "ft_epochs": ep,
+                                 "ft_eval": fe, "test": te})
+                    print("  [seed %d] k=%2d lr=%.0e ep=%2d: ft_eval=%.4f  test=%.4f" % (
+                        sd, k, lr, ep, fe[0], te[0]), flush=True)
+
+        # **按 ft_eval 选最优**，再报告该配置的 test —— 不能拿 test 选超参
+        best_per_k = {}
+        for k in sorted({r["k"] for r in grid}):
+            rows = [r for r in grid if r["k"] == k]
+            best_per_k[str(k)] = max(rows, key=lambda r: r["ft_eval"][0])
+        runs.append({"seed": sd, "zero_shot": {"ft_eval": z_fe, "test": z_te},
+                     "grid": grid, "best_per_k": best_per_k,
+                     "seconds": round(time.time() - t0, 1)})
+        print("  [seed %d] done %.0fs" % (sd, time.time() - t0), flush=True)
+
+    def _ms(vals):
+        v = [x for x in vals if x is not None and not (isinstance(x, float) and np.isnan(x))]
+        return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4),
+                "n": len(v)} if v else None
+
+    ks = sorted({k for r in runs for k in r["best_per_k"]}, key=int)
+    out = {
+        # 显式类型标记：summarize 靠它把 adapt 结果从主结果表里剔出去。
+        # 以前靠 "zero_shot" in d 判断，v5 改了输出结构后就失效了。
+        "kind": "adapt",
+        "task": a.task, "seeds": seeds, "split_seed": a.split_seed,
+        "epochs": a.epochs, "source": "xy2022",
+        "ft_pool": "xiao2021(按标本切一半)", "ft_eval": "xiao2021(另一半)",
+        "test": "xiao2017",
+        "ft_pool_ids": ft_pool, "ft_eval_ids": ft_eval,
+        "shots_are_on": "xiao2021 (88 panels), NOT xiao2017 (22 panels)",
+        "selection_metric": "ft_eval (NOT test)",
+        "primary_metric": "mIoU" if a.task == "seg" else "bF1@tol1",
+        "runs": runs,
+        "zero_shot_ft_eval": _ms([r["zero_shot"]["ft_eval"][0] for r in runs]),
+        "zero_shot_test": _ms([r["zero_shot"]["test"][0] for r in runs]),
+        "best_per_k": {},
+    }
+    for k in ks:
+        rows = [r["best_per_k"][k] for r in runs if k in r["best_per_k"]]
+        out["best_per_k"][k] = {
+            "n": len(rows),
+            "ft_eval": _ms([b["ft_eval"][0] for b in rows]),
+            "test": _ms([b["test"][0] for b in rows]),
+            "ft_lr": sorted({b["ft_lr"] for b in rows}),
+            "ft_epochs": sorted({b["ft_epochs"] for b in rows}),
+        }
+    json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print("== adapt/%s seeds=%s split_seed=%d ==" % (a.task, seeds, a.split_seed))
+    for k in ("zero_shot_ft_eval", "zero_shot_test"):
+        if out[k]:
+            print("   %-16s %.4f ± %.4f" % (k, out[k]["mean"], out[k]["std"]))
+    for k, b in sorted(out["best_per_k"].items(), key=lambda x: int(x[0])):
+        print("   best k=%-3s (lr=%s ep=%s) ft_eval=%.4f test=%.4f" % (
+            k, b["ft_lr"], b["ft_epochs"], b["ft_eval"]["mean"], b["test"]["mean"]))
     print("  -> %s" % a.out, flush=True)
 
 

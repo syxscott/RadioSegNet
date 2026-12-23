@@ -29,8 +29,9 @@ IMG_DIR = os.path.join(DATASET, "images")
 CACHE_DIR = os.environ.get("RS_CACHE", os.path.join(REPO_ROOT, "data", "experiments", "cache"))
 _CACHE = {}
 
-# 缓存 schema 版本：改这里会让旧缓存自动失效
-CACHE_SCHEMA = "v4-multi"
+# 缓存 schema 版本：改这里会让旧缓存自动失效。
+# v5：shell_boundary 改成 letterbox 之后重算，旧缓存里的破碎边界必须作废。
+CACHE_SCHEMA = "v5-multi"
 
 
 def load_coco():
@@ -63,7 +64,11 @@ def prepare(size, force=False):
     # 不会静默读到上一版（v3 曾因 9940 -> 9950 而读到旧缓存）。
     import hashlib
     _ann = os.path.join(DATASET, "annotations.json")
-    _h = hashlib.sha256(open(_ann, "rb").read()).hexdigest()[:10] if os.path.exists(_ann) else "noann"
+    if os.path.exists(_ann):
+        with open(_ann, "rb") as _f:
+            _h = hashlib.sha256(_f.read()).hexdigest()[:10]
+    else:
+        _h = "noann"
     cache = os.path.join(CACHE_DIR, "cache_%s_%d_%s.npz" % (CACHE_SCHEMA, size, _h))
     if os.path.exists(cache) and not force:
         z = np.load(cache)
@@ -83,8 +88,22 @@ def prepare(size, force=False):
         m = np.zeros((len(cats), H, W), dtype=bool)
         for a in byimg.get(im["id"], []):
             m[idx[a["category_id"]]] |= (ann_to_mask(a["segmentation"], H, W) > 0)
-        m = np.stack([letterbox(m[c].astype(np.uint8), size, fill=0, is_label=True) > 0
-                      for c in range(len(cats))])
+        # 细目标（transverse_band / constriction / caveal_rib / pore / surface_hollow）
+        # 在 xiao2021（约 1000 px -> 256）下用 NEAREST 会大量断裂/消失。
+        # 缩小时改用 INTER_AREA 再阈值化，能保住细结构；放大时仍用 NEAREST。
+        import cv2
+        def _rs(mask):
+            h, w = mask.shape
+            s = min(size / float(h), size / float(w))
+            if s >= 1.0:
+                return letterbox(mask.astype(np.uint8), size, fill=0, is_label=True) > 0
+            nh, nw = max(1, int(round(h * s))), max(1, int(round(w * s)))
+            r = cv2.resize(mask.astype(np.uint8), (nw, nh), interpolation=cv2.INTER_AREA)
+            out = np.zeros((size, size), dtype=bool)
+            y0, x0 = (size - nh) // 2, (size - nw) // 2
+            out[y0:y0 + nh, x0:x0 + nw] = r > 0
+            return out
+        m = np.stack([_rs(m[c]) for c in range(len(cats))])
         # **边界必须在 letterbox 之后重算**：原始分辨率下 1 px 宽的 shell_boundary
         # 用 NEAREST 缩到 256（xiao2021 约 1/4 尺度）会丢 3/4 像素、碎成离散点；
         # 而 xy2022 原图只有 150-200 px，缩到 256 反而是放大。跨来源对比会失真。
@@ -140,18 +159,32 @@ def head_maps(multi_i, names, heads):
     return out
 
 
-def split_ids(coco, mode, seed=20261223, n_val=2, n_test=3):
+def split_ids(coco, mode, seed=20261223, n_val=2, n_test=3, dedup=False):
     """返回 dict('train'|'val'|'test' -> [image_id...])。
 
     **划分种子与训练种子是两件事**：这里默认 20261223（与 README/diag.py 一致），
     调用方若要多次重划分交叉验证，请显式传 split_seed，不要复用训练 seed。
+
+    dedup=True 时，从 train 里剔除与 val/test **重复标本**（duplicate_group）的面板。
+    literature 划分下有 8 组跨 split 重复（DUP003..007/009 跨 xiao2017<->xy2022，
+    DUP010/011 跨 xiao2021<->xy2022），不剔除就是评估泄漏。
     """
     imgs = coco["images"]
     by_name = {im["file_name"].split("/", 1)[1]: im["id"] for im in imgs}
     if mode == "literature":
         with io.open(os.path.join(DATASET, "splits.json"), encoding="utf-8") as f:
             sp = json.load(f)
-        return {k: [by_name[f] for f in sp[k]] for k in ("train", "val", "test")}
+        out = {k: [by_name[f] for f in sp[k]] for k in ("train", "val", "test")}
+        if dedup:
+            byid = {im["id"]: im for im in imgs}
+            held = set()
+            for k in ("val", "test"):
+                for i in out[k]:
+                    held.add(byid[i].get("duplicate_group") or "")
+            held.discard("")
+            out["train"] = [i for i in out["train"]
+                            if (byid[i].get("duplicate_group") or "") not in held]
+        return out
     if mode in ("plateheldout", "indomain"):
         xy = [im for im in imgs if im["source"] == "xy2022"]
         plates = sorted({im["plate_id"] for im in xy})

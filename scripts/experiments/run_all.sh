@@ -46,14 +46,17 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "seg" ]; then
   queue+=("seg|plateheldout|--class-weight median --ignore-stuff|_cwmedian")
 fi
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "boundary" ]; then
-  queue+=("boundary|literature|--class-weight sqrt|")
-  queue+=("boundary|plateheldout|--class-weight sqrt|")
-  queue+=("boundary|specimen|--class-weight sqrt|")
+  # boundary 是二分类，权重在 train_boundary 里固定 [1.0, 3.0]（v2 实测 sqrt 会把
+  # 正样本顶到背景的几十倍）。这里**不传 --class-weight**，传了也是被忽略的死参数。
+  queue+=("boundary|literature||")
+  queue+=("boundary|plateheldout||")
+  queue+=("boundary|specimen||")
 fi
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "attr" ]; then
-  queue+=("attr|literature|--class-weight sqrt|")
-  queue+=("attr|plateheldout|--class-weight sqrt|")
-  queue+=("attr|specimen|--class-weight sqrt|")
+  # attr 是图像级多标签分类，类别权重不适用（每个属性头各自 softmax）。
+  queue+=("attr|literature||")
+  queue+=("attr|plateheldout||")
+  queue+=("attr|specimen||")
 fi
 
 echo "=== 队列 ${#queue[@]} 个作业，并行 $JOBS ==="
@@ -68,9 +71,10 @@ wait
 
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "mt" ]; then
   echo "=== 多头（按 task_group 拆头）==="
+  MT_FORCE=""; [ "$FORCE" = "1" ] && MT_FORCE="--force"
   for split in plateheldout specimen; do
     python3 run_mt.py --split "$split" --seeds "$SEEDS" --split-seed "$SPLIT_SEED" \
-      --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
+      --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" $MT_FORCE \
       --out "results/mt_${split}.json" > "logs/mt_${split}.log" 2>&1 &
   done
   wait
@@ -78,15 +82,19 @@ fi
 
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "adapt" ]; then
   echo "=== 域适应 ==="
+  AD_FORCE=""; [ "$FORCE" = "1" ] && AD_FORCE="--force"
   for task in seg boundary; do
     python3 adapt.py --task "$task" --shots 0,4,8,16,32 \
       --ft-lr 2e-4,1e-3 --ft-epochs 5,10 --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
+      --seeds "$SEEDS" --split-seed "$SPLIT_SEED" $AD_FORCE \
       --out "results/adapt_${task}.json" > "logs/adapt_${task}.log" 2>&1 &
   done
   wait
 fi
 
 echo "=== 诊断与汇总 ==="
-python3 diag.py --out results/diag.json > logs/diag.log 2>&1
+# diag 必须收到同一个 --size：它统计的是 letterbox 后的像素占比，
+# 用默认 256 而实验跑 512 时，class_pixel_pct 与实验结果对不上。
+python3 diag.py --size "$SIZE" --out results/diag.json > logs/diag.log 2>&1
 python3 summarize.py --dir results --out results/report.md
 echo "ALL DONE"

@@ -80,22 +80,89 @@ for m in ("literature", "plateheldout", "specimen"):
     for k in ev:
         ck(k in rows[0], "evaluable_attributes 返回了 attributes() 没有的键: %s" % k)
 
-print("=== 数据集 __getitem__ ===")
+print("=== 聚合工具（common.mean_std / macro_f1）===")
+from common import mean_std, macro_f1 as macro_f1_cls, IoUAccumulator
+ck(mean_std([None, None]) is None, "mean_std 全 None 应返回 None（空头）")
+ck(mean_std([0.5, None])["n"] == 1, "mean_std 没有过滤 None")
+ck(mean_std([float("nan"), 1.0])["n"] == 1, "mean_std 没有过滤 NaN")
+# 逐类 macro F1：只在 GT 出现过的类上平均
+_p = np.array([1, 1, 2, 2]); _g = np.array([1, 2, 2, 2])
+_f1p, _f1a, _pres = macro_f1_cls(_p, _g, 4)
+ck(_pres == [1, 2], "macro_f1 的 present 类不对: %s" % _pres)
+# p=[1,1,2,2] g=[1,2,2,2]：类1 F1=2/3，类2 F1=4/5，类0/3 都是 0
+ck(abs(_f1a - (2.0 / 3 + 4.0 / 5) / 4) < 1e-9, "macro_f1_all 口径不对: %.4f" % _f1a)
+ck(abs(_f1p - (2.0 / 3 + 4.0 / 5) / 2) < 1e-9, "macro_f1(present) 口径不对: %.4f" % _f1p)
+print("  macro_f1 present=%.4f all=%.4f present_cls=%s" % (_f1p, _f1a, _pres))
+
+print("=== IoUAccumulator 全局累计 ===")
+_acc = IoUAccumulator(3)
+# 图1：类1 全对；图2：GT 空但预测出 1 px 假阳性 —— 全局 union 必须把它算进去
+_acc.add(np.array([1, 1, 0, 0]), np.array([1, 1, 0, 0]))
+_acc.add(np.array([1, 0, 0, 0]), np.array([0, 0, 0, 0]))
+_iou, _dice, _pres = _acc.result()
+ck(abs(_iou[1] - 2.0 / 3.0) < 1e-9, "IoUAccumulator 类1 IoU 应为 2/3，实得 %.4f" % _iou[1])
+ck(bool(_pres[1]) and not bool(_pres[2]), "IoUAccumulator present 判错")
+ck(np.isnan(_iou[2]), "GT 与预测都没有的类应给 nan，不是 0")
+print("  IoU(1)=%.4f  present=%s" % (_iou[1], _pres.tolist()))
+
+print("=== 数据集 __getitem__ / 模型前向 ===")
 try:
     import torch
     from common import SegDS, AttrDS
     from rsmodel import UNet, AttrNet, MultiHeadUNet
-    sp = rsdata.split_ids(coco, "plateheldout")
-    labs = np.stack([rsdata.to_single(multi[i], names, ["shell", "apical_portion",
-                                                        "ventral_wing", "dorsal_wing",
-                                                        "spine", "aperture"]) for i in range(len(ids))])
-    ds = SegDS(imgs, labs, masks, ids, set(sp["train"]), augment=True)
-    x, y, v = ds[0]
-    ck(tuple(x.shape) == (1, 64, 64), "SegDS x shape: %s" % (tuple(x.shape),))
-    ck(tuple(y.shape) == (64, 64), "SegDS y shape: %s" % (tuple(y.shape),))
-    ck(tuple(v.shape) == (64, 64), "SegDS v shape: %s" % (tuple(v.shape),))
-    print("  SegDS ->", tuple(x.shape), tuple(y.shape), tuple(v.shape))
+except Exception as ex:
+    # 只吞「torch 装不上」这一种情况。别用宽 except —— 四元组解包写错、
+    # 形状不对都会变成「跳过」，等于把全部 torch 侧检查静默作废。
+    print("  跳过（本机 torch 不可用: %s）" % str(ex)[:80])
+    torch = None
 
+if torch is not None:
+    sp = rsdata.split_ids(coco, "plateheldout")
+    core = ["shell", "apical_portion", "ventral_wing", "dorsal_wing", "spine", "aperture"]
+    labs = np.stack([rsdata.to_single(multi[i], names, core) for i in range(len(ids))])
+    stuff = multi[:, names.index("ignore_region")]
+
+    ds = SegDS(imgs, labs, masks, ids, set(sp["train"]))
+    xa, ya, pada, vala = ds[0]
+    ck(tuple(xa.shape) == (1, 64, 64), "SegDS x shape: %s" % (tuple(xa.shape),))
+    ck(tuple(ya.shape) == (64, 64), "SegDS y shape: %s" % (tuple(ya.shape),))
+    # **四元组**：v5 之前是三元组，写错会 ValueError
+    ck(tuple(pada.shape) == (64, 64) and tuple(vala.shape) == (64, 64),
+       "SegDS 应返回 (x, y, pad, valid) 四元组")
+    ck(torch.equal(pada, vala), "无 exclude 时 pad 应等于 valid")
+    print("  SegDS ->", tuple(xa.shape), tuple(ya.shape), tuple(pada.shape), tuple(vala.shape))
+
+    # **--ignore-stuff 的语义**：exclude 只扣 valid，**绝不能**把输入涂黑。
+    # 取训练集里 ignore_region 非空的面板 —— 不能假设第 0 张就是（数据一变就误报）。
+    tr_ids = set(sp["train"])
+    cand = [i for i in range(len(ids)) if ids[i] in tr_ids and stuff[i].any()]
+    ck(bool(cand), "训练集里找不到 ignore_region 非空的面板，无法验证 --ignore-stuff")
+    if cand:
+        j = ds.idx.index(cand[0])
+        xa2, _, _, _ = ds[j]
+        dsx = SegDS(imgs, labs, masks, ids, tr_ids, exclude=stuff)
+        xb, yb, padb, valb = dsx[j]
+        ck(torch.equal(xa2, xb), "exclude 改变了输入图像 —— exclude 必须只作用于 valid")
+        s0 = torch.from_numpy(stuff[cand[0]]).bool()
+        ck(int((valb.numpy() & s0.numpy()).sum()) == 0, "valid 没有扣掉 ignore_region")
+        ck(int((padb.numpy() & s0.numpy()).sum()) > 0,
+           "pad 被扣掉了 ignore_region（pad 只该是 letterbox 区）")
+        print("  exclude: valid 扣掉 ignore_region %d px；输入图像与无 exclude 时逐像素相同"
+              % int((padb.numpy() & s0.numpy()).sum()))
+
+        # 增强后 ignore_region 不能被整块清零（v5 曾把 exclude 当 pad 用，训练图被涂黑）
+        ds_aug = SegDS(imgs, labs, masks, ids, {int(ids[cand[0]])}, augment=True, exclude=stuff)
+        torch.manual_seed(0)
+        xc, _, _, _ = ds_aug[0]
+        s1 = stuff[ds_aug.idx[0]]
+        raw = imgs[ds_aug.idx[0]].astype(np.float32) / 255.0
+        fz = float((xc[0].numpy()[s1] == 0).mean())
+        ck(fz < 0.99, "增强后 ignore_region 被整块涂黑（%.1f%% 为 0）—— exclude 被当成 pad 用了"
+           % (100 * fz))
+        print("  增强后 ignore_region 内为 0 的比例: %.1f%%（原始 %.1f%%）"
+              % (100 * fz, 100 * float((raw[s1] == 0).mean())))
+
+    # AttrDS：bool 键 + 水平翻转同步交换 dorsal_side 的 L/R
     tasks = {"orientation_known": {"vals": ["False", "True"],
                                     "map": {"False": 0, "True": 1}}}
     ads = AttrDS(imgs, masks, ids, set(sp["train"]), rows, tasks, augment=True)
@@ -103,6 +170,16 @@ try:
     ck(y["orientation_known"].item() >= 0,
        "AttrDS 把 bool 属性映射成了 -1（词表键是 str，取的时候必须 str()）")
     print("  AttrDS ->", tuple(x.shape), y["orientation_known"].item())
+
+    tsk = {"dorsal_side": {"vals": ["L", "R"], "map": {"L": 0, "R": 1}}}
+    rows2 = [dict(r, dorsal_side="L") for r in rows]
+    ads2 = AttrDS(imgs, masks, ids, {ids[0]}, rows2, tsk, augment=True)
+    seen = set()
+    for _ in range(40):
+        _, yy, _ = ads2[0]
+        seen.add(int(yy["dorsal_side"]))
+    ck(seen == {0, 1}, "AttrDS 水平翻转没有交换 dorsal_side（40 次只看到 %s）" % seen)
+    print("  AttrDS 翻转 dorsal_side 取值集合:", sorted(seen))
 
     x = torch.zeros(2, 1, 64, 64)
     net = UNet(7, base=16)
@@ -117,12 +194,27 @@ try:
         ck(tuple(o[h].shape) == (2, n, 64, 64), "MultiHeadUNet %s 输出 %s" % (h, tuple(o[h].shape)))
     print("  MultiHeadUNet ->", {h: tuple(o[h].shape) for h in heads})
 
-    an = AttrNet({"a": 2, "b": 3}, width=16)
+    # AttrNet：掩膜池化。valid 全 1 时应等于普通池化；valid 之外的像素必须被忽略
+    an = AttrNet({"a": 2, "b": 3}, width=16).eval()
     o = an(x)
     ck(set(o) == {"a", "b"}, "AttrNet 头不对")
-    print("  AttrNet ->", {k: tuple(v.shape) for k, v in o.items()})
-except Exception as ex:
-    print("  跳过（本机 torch 不可用: %s）" % str(ex)[:80])
+    vfull = torch.ones(2, 1, 64, 64, dtype=torch.bool)
+    ck(torch.allclose(an(x, vfull)["a"], o["a"], atol=1e-6),
+       "AttrNet 掩膜池化在 valid 全 1 时与普通池化不等")
+    vq = torch.zeros(2, 1, 64, 64, dtype=torch.bool); vq[:, :, :32, :32] = True
+    xr = torch.zeros(2, 1, 64, 64); xr[:, :, 32:, :] = 1.0
+    ck(torch.allclose(an(xr, vq)["a"], an(torch.zeros_like(xr), vq)["a"], atol=1e-6),
+       "AttrNet 掩膜池化没有忽略 valid 之外的像素")
+    print("  AttrNet ->", {k: tuple(v.shape) for k, v in o.items()}, "（掩膜池化 OK）")
+
+    # run_mt 的空头聚合：GT 里一个类都没有时 mIoU 必须记 None，不能记 0.0
+    acc0 = IoUAccumulator(5)
+    acc0.add(np.zeros((8, 8), np.uint8), np.zeros((8, 8), np.int64))
+    i0, d0, p0 = acc0.result()
+    fg0 = [c for c in range(1, 5) if p0[c]]
+    ck(fg0 == [], "空头判定不对: %s" % fg0)
+    ck(mean_std([None]) is None, "空头 mIoU 应记 None")
+    print("  空头聚合 -> fg=%s, mean_std([None])=%s" % (fg0, mean_std([None])))
 
 print("=== 边界重算口径 ===")
 n = coco["info"]["annotation_normalization"]["recomputed_shell_boundary"]

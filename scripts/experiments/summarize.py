@@ -7,11 +7,18 @@
 `val_bF1_tol1` / `test_bF1_tol1`），导致边界实验全输出 —；而且完全不支持
 run_mt.py 的 multitask；attr 某次运行返回 error 时会 KeyError。
 """
-import os, io, json, argparse, glob
+import os, io, json, argparse, glob, math
+
+
+def is_adapt(d):
+    """adapt 结果（v5 起带 kind 标记；旧结果用 zero_shot 键）。"""
+    return d.get("kind") == "adapt" or "zero_shot" in d
 
 
 def fmt(v, n=4):
     if v is None:
+        return "—"
+    if isinstance(v, float) and math.isnan(v):
         return "—"
     if isinstance(v, dict):
         if "mean" not in v:
@@ -42,7 +49,7 @@ def main():
 
     L = []
     A = L.append
-    A("# RadioSegNet 基线实验结果（v4）\n")
+    A("# RadioSegNet 基线实验结果（v5）\n")
     A("数据：711 面板 / **9 950** 标注 / 17 类。")
     A("图像 letterbox 到 256×256（不拉伸），**补零区已从 loss 与指标中 mask 掉**。")
     A("多种子结果给 **mean ± std**；划分种子固定 `%s`。\n" %
@@ -55,13 +62,15 @@ def main():
     A("|---|---|---|---|")
     for k in sorted(R):
         d = R[k]
-        if "zero_shot" in d:      # adapt_* 的 task 是 seg/boundary，但不是主表成员
+        if is_adapt(d):           # adapt_* 的 task 是 seg/boundary，但不是主表成员
             continue
         t = d["task"]
         if t == "seg":
             v, te = d.get("val_mIoU"), d.get("test_mIoU")
         elif t == "boundary":
-            v, te = d.get("val_bF1_tol1"), d.get("test_bF1_tol1")
+            # v2 的旧结果键名是 val_bF1 / test_bF1，v3 起改成 *_tol1
+            v = d.get("val_bF1_tol1", d.get("val_bF1"))
+            te = d.get("test_bF1_tol1", d.get("test_bF1"))
         elif t == "multitask":
             v, te = d.get("val_mIoU"), d.get("test_mIoU")
         else:
@@ -75,22 +84,42 @@ def main():
     A("| plateheldout | 507 | 37 | 57 | 同一图版的成像风格 | 同一标本跨图版出现 |")
     A("| specimen | 451 | 60 | 90 | 同一标本的多张图 | 同一图版上不同标本共享拍摄批次 |")
 
-    # 逐类 IoU（seg）
+    # 逐类 IoU（seg）—— **跨种子聚合**，不能只打印 runs[0]
     for k in sorted(R):
         d = R[k]
-        if "zero_shot" in d or d.get("task") != "seg" or not d.get("runs"):
+        if is_adapt(d) or d.get("task") != "seg" or not d.get("runs"):
             continue
-        r0 = d["runs"][0]
-        A("\n## 2. 语义分割逐类 IoU（%s，seed %s）\n" % (k, r0.get("seed")))
+        rr = d["runs"]
+        classes = []
+        for r in rr:
+            # v2 的旧结果键名是 class_names，v3 起改成 classes
+            for c in (r.get("classes") or r.get("class_names") or []):
+                if c not in classes:
+                    classes.append(c)
+
+        def agg_cls(nm, field, name):
+            xs = [r[nm][name].get(field) for r in rr
+                  if name in r.get(nm, {}) and r[nm][name].get(field) is not None
+                  and not (isinstance(r[nm][name].get(field), float)
+                           and math.isnan(r[nm][name].get(field)))]
+            if not xs:
+                return "—"
+            mu = sum(xs) / len(xs)
+            sd = (sum((x - mu) ** 2 for x in xs) / len(xs)) ** 0.5
+            return "%.4f ± %.4f" % (mu, sd) if len(xs) > 1 else "%.4f" % mu
+
+        A("\n## 2. 语义分割逐类 IoU（%s，%d 个种子）\n" % (k, len(rr)))
         A("| 类别 | val IoU | val Dice | test IoU | test Dice | GT 中存在 |")
         A("|---|---|---|---|---|---|")
-        for name in r0.get("classes", []):
-            v = r0["val"].get(name); t = r0["test"].get(name)
-            if v is None:
+        for name in classes:
+            if not any(name in r.get("val", {}) for r in rr):
                 continue
+            present = any(r.get("val", {}).get(name, {}).get("present_in_gt") or
+                          r.get("test", {}).get(name, {}).get("present_in_gt") for r in rr)
             A("| `%s` | %s | %s | %s | %s | %s |" % (
-                name, fmt(v["IoU"]), fmt(v["Dice"]), fmt(t["IoU"]), fmt(t["Dice"]),
-                "yes" if (v["present_in_gt"] or t["present_in_gt"]) else "—"))
+                name, agg_cls("val", "IoU", name), agg_cls("val", "Dice", name),
+                agg_cls("test", "IoU", name), agg_cls("test", "Dice", name),
+                "yes" if present else "—"))
 
     # 多头逐头
     for k in sorted(R):
@@ -107,7 +136,7 @@ def main():
     # 边界
     for k in sorted(R):
         d = R[k]
-        if "zero_shot" in d or d.get("task") != "boundary":
+        if is_adapt(d) or d.get("task") != "boundary":
             continue
         A("\n## 4. 边界检测（%s）\n" % k)
         A("| 集合 | 边界F1(tol=1) | 边界F1(tol=2) | Dice | precision | recall |")
@@ -117,7 +146,10 @@ def main():
             if not vals:
                 continue
             def m(key):
-                xs = [x[key] for x in vals if x.get(key) is not None]
+                # v2 的旧结果里边界 F1 叫 boundary_F1，v3 起叫 boundary_F1_tol1
+                alt = "boundary_F1" if key == "boundary_F1_tol1" else key
+                xs = [x.get(key, x.get(alt)) for x in vals
+                      if x.get(key, x.get(alt)) is not None]
                 if not xs:
                     return "—"
                 mu = sum(xs) / len(xs)
@@ -127,38 +159,96 @@ def main():
                 nm, m("boundary_F1_tol1"), m("boundary_F1_tol2"), m("Dice"),
                 m("precision"), m("recall")))
 
-    # 属性
+    # 属性 —— **跨种子聚合**，并标出退化属性
     for k in sorted(R):
         d = R[k]
-        if "zero_shot" in d or d.get("task") != "attr" or not d.get("runs"):
+        if d.get("task") != "attr" or not d.get("runs"):
             continue
-        r0 = d["runs"][0]
-        A("\n## 5. 图像级属性（%s，可评估=%s）\n" % (
-            k, ", ".join(r0.get("evaluable_attributes", []))))
+        rr = d["runs"]
+        ev, tv = [], {}
+        for r in rr:
+            for t in r.get("evaluable_attributes", []):
+                if t not in ev:
+                    ev.append(t)
+            for t, vals in r.get("task_values", {}).items():
+                for v in vals:
+                    if v not in tv.setdefault(t, []):
+                        tv[t].append(v)
+        dv = sorted({t for r in rr for t in r.get("degenerate_attributes_val", [])})
+        dt = sorted({t for r in rr for t in r.get("degenerate_attributes_test", [])})
+        A("\n## 5. 图像级属性（%s，%d 个种子，可评估=%s）\n" % (
+            k, len(rr), ", ".join(ev)))
+        if dv or dt:
+            A("> **退化属性**（该 split 内只有一个取值，macroF1 恒为 1.0，已从均值中排除）："
+              "val = %s；test = %s。\n" % (dv or "无", dt or "无"))
         A("| 属性 | 取值 | val acc | val macroF1 | test acc | test macroF1 | n(test) |")
         A("|---|---|---|---|---|---|---|")
-        for t, vals in r0.get("task_values", {}).items():
-            v = r0.get("val", {}).get(t, {}); te = r0.get("test", {}).get(t, {})
+
+        def agg_attr(nm, t, field):
+            xs = [r[nm][t].get(field) for r in rr
+                  if t in r.get(nm, {}) and r[nm][t].get(field) is not None
+                  and not (isinstance(r[nm][t].get(field), float)
+                           and math.isnan(r[nm][t].get(field)))]
+            if not xs:
+                return "—"
+            mu = sum(xs) / len(xs)
+            sd = (sum((x - mu) ** 2 for x in xs) / len(xs)) ** 0.5
+            return "%.4f ± %.4f" % (mu, sd) if len(xs) > 1 else "%.4f" % mu
+
+        for t in ev:
+            ns = [r["test"][t].get("n") for r in rr if t in r.get("test", {})]
+            ns = [x for x in ns if x is not None]
             A("| `%s` | %s | %s | %s | %s | %s | %s |" % (
-                t, "/".join(vals), fmt(v.get("acc")), fmt(v.get("macroF1")),
-                fmt(te.get("acc")), fmt(te.get("macroF1")), te.get("n", "-")))
+                t, "/".join(tv.get(t, [])), agg_attr("val", t, "acc"),
+                agg_attr("val", t, "macroF1"), agg_attr("test", t, "acc"),
+                agg_attr("test", t, "macroF1"),
+                ("%d" % round(sum(ns) / len(ns))) if ns else "-"))
 
     # 域适应
     for k in sorted(R):
         d = R[k]
-        if d.get("task") != "adapt" and "zero_shot" not in d:
+        if not is_adapt(d):
             continue
-        A("\n## 6. 域适应（%s）\n" % k)
-        A("源域 xy2022 → 目标域 xiao2021(一半微调/一半评估) / xiao2017(测试)\n")
-        A("**超参按 ft_eval 选，不按 test 选。**\n")
-        A("| 微调样本 | ft_lr | ft_epochs | ft_eval | test |")
-        A("|---|---|---|---|---|")
-        z = d.get("zero_shot", {})
-        A("| 0 | - | - | %s | %s |" % (fmt(z.get("ft_eval", [None])[0]),
-                                       fmt(z.get("test", [None])[0])))
+        seeds = d.get("seeds") or ([d["seed"]] if "seed" in d else [])
+        pm = d.get("primary_metric") or "指标"
+        A("\n## 6. 域适应（%s，%d 个种子）\n" % (k, len(seeds) or 1))
+        A("源域 %s → 目标域 %s / %s\n" % (
+            d.get("source", "xy2022"), d.get("ft_pool", "xiao2021(一半)"),
+            d.get("test", "xiao2017")))
+        A("**超参按 %s 选，不按 test 选。** 主指标 = %s。\n" % (
+            d.get("selection_metric", "ft_eval"), pm))
+        A("| 微调样本 | 种子数 | ft_lr | ft_epochs | %s | test |" % pm)
+        A("|---|---:|---|---|---|---|")
+
+        def _mean_std(v):
+            """把 v4 的 [x] / v5 的 {mean,std,n} 统一成 fmt 认的形状。"""
+            if isinstance(v, dict):
+                return v
+            if isinstance(v, (list, tuple)):
+                return {"mean": v[0]} if v and v[0] is not None else None
+            return {"mean": v} if v is not None else None
+
+        zfe = _mean_std(d.get("zero_shot_ft_eval"))
+        zte = _mean_std(d.get("zero_shot_test"))
+        if zfe is None and "zero_shot" in d:          # v4 旧格式
+            z = d["zero_shot"] or {}
+            zfe = _mean_std(z.get("ft_eval"))
+            zte = _mean_std(z.get("test"))
+        A("| 0 | %d | — | — | %s | %s |" % (len(seeds) or 1, fmt(zfe), fmt(zte)))
+
         for kk, b in sorted(d.get("best_per_k", {}).items(), key=lambda x: int(x[0])):
-            A("| %s | %.0e | %d | %s | %s |" % (
-                kk, b["ft_lr"], b["ft_epochs"], fmt(b["ft_eval"][0]), fmt(b["test"][0])))
+            if isinstance(b.get("ft_eval"), dict):    # v5：跨种子聚合
+                fe, te = b["ft_eval"], b["test"]
+                lrs = b.get("ft_lr") or []
+                eps = b.get("ft_epochs") or []
+                lr_s = "/".join("%.0e" % x for x in lrs) if lrs else "—"
+                ep_s = "/".join(str(x) for x in eps) if eps else "—"
+                n_s = b.get("n", len(seeds))
+            else:                                      # v4：单种子
+                fe = {"mean": b["ft_eval"][0]} if b["ft_eval"][0] is not None else None
+                te = {"mean": b["test"][0]} if b["test"][0] is not None else None
+                lr_s, ep_s, n_s = "%.0e" % b["ft_lr"], str(b["ft_epochs"]), 1
+            A("| %s | %s | %s | %s | %s | %s |" % (kk, n_s, lr_s, ep_s, fmt(fe), fmt(te)))
 
     txt = "\n".join(L) + "\n"
     with io.open(a.out, "w", encoding="utf-8", newline="\n") as f:

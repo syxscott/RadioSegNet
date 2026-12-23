@@ -12,7 +12,9 @@
 
 ```
 scripts/
+├── mk_code_doc.py        生成 docs/代码结构.md（扫源码，改完代码重跑）
 ├── experiments/          基线实验（本轮的重点）
+│   ├── common.py         公共层：编解码 / letterbox / 指标 / 数据集 / 聚合
 │   ├── rsdata.py         数据准备：letterbox、三套划分、属性表
 │   ├── rsmodel.py        模型：U-Net / MultiHeadUNet / AttrNet
 │   ├── run.py            三任务训练（seg / boundary / attr），多种子
@@ -110,10 +112,15 @@ python scripts/run_all_audit.py
 |---|---|---|---|---|
 | `literature` | 601 | 88 | 22 | 按文献隔离：train=xy2022 / val=xiao2021 / test=xiao2017 |
 | `plateheldout` | 507 | 37 | 57 | xy2022 内部按**图版整体**留出 |
-| `specimen` | 451 | 60 | 90 | xy2022 内部按**标本号**分组留出（最严格） |
+| `specimen` | 451 | 60 | 90 | xy2022 内部按**标本号**分组留出 |
 
-`literature` 的 test 只有 14 个独立标本、2 个物种，**没有统计功效**；
-`specimen` 的 val/test 最一致，是最可信的评估。
+**`plateheldout` 与 `specimen` 防的是不同维度的泄漏，不能简单说谁「最严格」**：
+前者防「同一图版的成像风格」（同图版上的不同标本仍可能同批次拍摄），
+后者防「同一标本的多张图」（同图版的成像风格仍然共享）。
+要同时防住两者，得按 (图版, 标本) 二维分组，目前没有这个划分。
+
+`literature` 的 test 只有 14 个独立标本、2 个物种，**没有统计功效**
+（v2 实测 test mIoU 0.2697，比 val 的 0.0655 高 4 倍 —— 不能当结论）。
 
 ---
 

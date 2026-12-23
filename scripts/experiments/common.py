@@ -164,6 +164,23 @@ def boundary_f1(pred_bin, gt_bin, tol=1, valid=None):
     return 2 * prec * rec / max(1e-9, prec + rec), prec, rec
 
 
+# ------------------------------------------------------------------ 类别口径
+# core 6 类经审计是**像素级互斥**的，可以安全地放在一个 softmax 头里。
+# zone / line / region 类空间上与 core 重叠，不能进同一个单通道头。
+CORE_CLASSES = ["shell", "apical_portion", "ventral_wing", "dorsal_wing", "spine", "aperture"]
+
+
+def seg_label_map(multi_i, names, include_stuff):
+    """core 6 类 + 可选 ignore_region -> 单通道（1..k，**局部类号**）。"""
+    classes = CORE_CLASSES + (["ignore_region"] if include_stuff else [])
+    out = np.zeros(multi_i.shape[1:], dtype=np.uint8)
+    # ignore_region 最低优先（先写），core 类后写覆盖它
+    order = (["ignore_region"] if include_stuff else []) + CORE_CLASSES
+    for cname in order:
+        out[multi_i[names.index(cname)]] = classes.index(cname) + 1
+    return out, classes
+
+
 # ------------------------------------------------------------------ 指标（全局累计）
 class IoUAccumulator:
     """**全数据集像素级累计** IoU / Dice（语义分割的标准口径）。
@@ -208,12 +225,57 @@ class IoUAccumulator:
         return float(np.nanmean([iou[c] for c in idx])) if idx else 0.0
 
 
+# ------------------------------------------------------------------ 聚合
+def mean_std(vals):
+    """mean/std，过滤 None / NaN；全空返回 None。
+
+    **空头必须过滤**：run_mt 的 zone/line 头在 literature 的 xiao2017 test 上
+    一个类都没有，mIoU 记 None。不过滤直接 np.mean 会抛 TypeError，
+    或者（如果记 0.0）把总 mIoU 拉低。
+    """
+    v = [x for x in vals if x is not None and not (isinstance(x, float) and np.isnan(x))]
+    return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4),
+            "n": len(v)} if v else None
+
+
+def macro_f1(p, g, n_cls):
+    """macro F1。返回 (present_mean, all_mean, present_classes)。
+
+    **只在 GT 中出现过的类上平均**：对全词表计 0 时，某个只在 2 张图里出现的
+    取值会把上限压到 2/n_cls，不同属性之间不可比。`all_mean` 保留全词表口径
+    便于对照，报告里两个都给。
+    """
+    p = np.asarray(p); g = np.asarray(g)
+    f1_all, f1_present, present = [], [], []
+    for c in range(n_cls):
+        tp = int(((p == c) & (g == c)).sum())
+        fp = int(((p == c) & (g != c)).sum())
+        fn = int(((p != c) & (g == c)).sum())
+        f1 = 2 * tp / max(1, 2 * tp + fp + fn)
+        f1_all.append(f1)
+        if (g == c).any():
+            f1_present.append(f1); present.append(c)
+    return (float(np.mean(f1_present)) if f1_present else None,
+            float(np.mean(f1_all)),
+            present)
+
+
 # ------------------------------------------------------------------ 数据集
 class SegDS:
-    """分割数据集。返回 (x, y, valid)；valid 标出 letterbox 补零区。"""
+    """分割数据集。返回 **(x, y, pad, valid)**。
 
-    def __init__(self, imgs, labs, masks, ids, keep, augment=False):
+    pad   : letterbox 补零区掩膜，**只**用于光度增强后把黑边重新清零。
+    valid : 额外扣除 exclude（例如 --ignore-stuff 时的 ignore_region），
+            只用于 loss 与指标。
+
+    **两者必须分开**：v5 曾用 masks & ~stuff 当 masks 传给 SegDS，
+    于是 x = x * v 把训练图里的邻标本/比例尺/烧录文字涂成纯黑，
+    而验证/测试不执行这行 —— 训练输入泄漏了 GT 位置，且训练/测试分布撕裂。
+    """
+
+    def __init__(self, imgs, labs, masks, ids, keep, augment=False, exclude=None):
         self.imgs = imgs; self.labs = labs; self.masks = masks; self.ids = ids
+        self.exclude = exclude
         self.idx = [i for i, v in enumerate(ids) if v in keep]
         self.augment = augment
 
@@ -226,7 +288,12 @@ class SegDS:
         i = self.idx[k]
         x = torch.from_numpy(self.imgs[i]).float().unsqueeze(0) / 255.0
         y = torch.from_numpy(self.labs[i]).long()
-        v = torch.from_numpy(self.masks[i]).bool()
+        pad = torch.from_numpy(self.masks[i]).bool()
+        if self.exclude is None:
+            valid = pad
+        else:
+            valid = pad & (~torch.from_numpy(self.exclude[i]).bool())
+        v = pad          # 光度增强后清零用的是 pad，不是 valid
         if self.augment:
             if random.random() < 0.5:
                 x = torch.flip(x, [2]); y = torch.flip(y, [1]); v = torch.flip(v, [1])
@@ -239,9 +306,9 @@ class SegDS:
             b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
             x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
             # 亮度/对比度抖动会把补零区从 0 抬成随机灰度，而验证/测试时补零区恒为 0。
-            # 必须重新清零，否则训练/评估分布不一致。
+            # 必须重新清零，否则训练/评估分布不一致。**只清补零区，不清 ignore_region**。
             x = x * v.unsqueeze(0).float()
-        return x, y, v
+        return x, y, pad, valid
 
 
 class AttrDS:

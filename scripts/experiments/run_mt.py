@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 import rsdata
-from common import iou_table, boundary_f1, IoUAccumulator, REPO_ROOT
+from common import iou_table, boundary_f1, IoUAccumulator, mean_std, REPO_ROOT
 from rsmodel import MultiHeadUNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -48,8 +48,15 @@ HEADS = {
 
 
 class MTDataset(Dataset):
-    def __init__(self, imgs, head_labs, masks, ids, keep, augment=False):
+    """返回 (x, y_dict, pad, valid_dict)。
+
+    pad        : letterbox 补零区，只用于光度增强后清零。
+    valid_dict : 每个头各自的 valid（core 头额外扣掉 ignore_region）。
+    """
+
+    def __init__(self, imgs, head_labs, masks, ids, keep, augment=False, head_valid=None):
         self.imgs = imgs; self.hl = head_labs; self.masks = masks; self.ids = ids
+        self.head_valid = head_valid
         self.idx = [i for i, v in enumerate(ids) if v in keep]
         self.augment = augment
 
@@ -60,22 +67,29 @@ class MTDataset(Dataset):
         i = self.idx[k]
         x = torch.from_numpy(self.imgs[i]).float().unsqueeze(0) / 255.0
         y = {h: torch.from_numpy(self.hl[h][i]).long() for h in self.hl}
-        v = torch.from_numpy(self.masks[i]).bool()
+        pad = torch.from_numpy(self.masks[i]).bool()
+        if self.head_valid is None:
+            vh = {h: pad for h in self.hl}
+        else:
+            vh = {h: torch.from_numpy(self.head_valid[h][i]).bool() for h in self.hl}
         if self.augment:
             if random.random() < 0.5:
                 x = torch.flip(x, [2]); y = {h: torch.flip(v_, [1]) for h, v_ in y.items()}
-                v = torch.flip(v, [1])
+                pad = torch.flip(pad, [1]); vh = {h: torch.flip(v_, [1]) for h, v_ in vh.items()}
             if random.random() < 0.5:
                 x = torch.flip(x, [1]); y = {h: torch.flip(v_, [0]) for h, v_ in y.items()}
-                v = torch.flip(v, [0])
+                pad = torch.flip(pad, [0]); vh = {h: torch.flip(v_, [0]) for h, v_ in vh.items()}
             if random.random() < 0.5:
                 k_ = random.choice([1, 2, 3])
                 x = torch.rot90(x, k_, [1, 2])
                 y = {h: torch.rot90(v_, k_, [0, 1]) for h, v_ in y.items()}
-                v = torch.rot90(v, k_, [0, 1])
+                pad = torch.rot90(pad, k_, [0, 1])
+                vh = {h: torch.rot90(v_, k_, [0, 1]) for h, v_ in vh.items()}
             b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
             x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
-        return x, y, v
+            # 补零区被抖成随机灰度，与验证/测试的纯黑不一致
+            x = x * pad.unsqueeze(0).float()
+        return x, y, pad, vh
 
 
 def main():
@@ -89,8 +103,13 @@ def main():
     ap.add_argument("--base", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--force", action="store_true",
+                    help="结果文件已存在时也重跑（默认跳过，便于断点续跑）")
     a = ap.parse_args()
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+    if os.path.exists(a.out) and not a.force:
+        print("skip %s (exists; --force to rerun)" % a.out, flush=True)
+        return
 
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
     imgs, multi, masks, ids = rsdata.prepare(a.size)
@@ -105,6 +124,7 @@ def main():
     heads = {h: len(v) + 1 for h, v in HEADS.items()}
     # core 头里 ignore_region 像素是背景（0），会被当负样本训练。
     # 邻标本/比例尺/文字不该参与 core 的损失，所以 core 头单独 mask 掉它们。
+    # **v5 算了 head_valid 却从没传进去**（死代码），现在真正用上。
     stuff_mask = multi[:, names.index("ignore_region")]
     head_valid = {h: masks for h in HEADS}
     head_valid["core"] = masks & (~stuff_mask)
@@ -115,9 +135,10 @@ def main():
         torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
         sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
             else rsdata.specimen_groups(coco, seed=a.split_seed)
-        tr = MTDataset(imgs, head_labs, masks, ids, set(sp["train"]), augment=True)
-        va = MTDataset(imgs, head_labs, masks, ids, set(sp["val"]))
-        te = MTDataset(imgs, head_labs, masks, ids, set(sp["test"]))
+        tr = MTDataset(imgs, head_labs, masks, ids, set(sp["train"]), augment=True,
+                       head_valid=head_valid)
+        va = MTDataset(imgs, head_labs, masks, ids, set(sp["val"]), head_valid=head_valid)
+        te = MTDataset(imgs, head_labs, masks, ids, set(sp["test"]), head_valid=head_valid)
         dl = DataLoader(tr, batch_size=a.bs, shuffle=True, num_workers=4, drop_last=True,
                         persistent_workers=True)
         dlv = DataLoader(va, batch_size=a.bs, num_workers=4, persistent_workers=True)
@@ -145,13 +166,13 @@ def main():
             acc = {h: IoUAccumulator(heads[h]) for h in heads}
             bf = []
             with torch.no_grad():
-                for x, y, v in loader:
+                for x, y, pad, vh in loader:
                     x = x.to(DEV)
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                         o = net(x)
-                    vv = v.numpy()
                     for h in heads:
                         p = o[h].float().argmax(1).cpu().numpy(); g = y[h].numpy()
+                        vv = vh[h].numpy()
                         for a_, b_, v_ in zip(p, g, vv):
                             acc[h].add(a_, b_, v_)
                     pb = (o["boundary"].float().argmax(1) > 0).cpu().numpy().astype(np.uint8)
@@ -165,13 +186,21 @@ def main():
                 fg = [c for c in range(1, heads[h]) if pres[c]]
                 # 空头记 None 而不是 0.0 —— 否则 literature 的 xiao2017 test 上
                 # zone/line 全空，会被当成 0 拉低总 mIoU。
+                # v5 之前 dice 算出来就丢了（只存 iou），现在 IoU/Dice 都存。
                 res[h] = {"mIoU": (round(float(np.nanmean([iou[c] for c in fg])), 4)
                                    if fg else None),
+                          "mDice": (round(float(np.nanmean([dice[c] for c in fg])), 4)
+                                    if fg else None),
                           "per_class": {HEADS[h][c - 1]: (None if np.isnan(iou[c])
                                                           else round(float(iou[c]), 4))
-                                        for c in range(1, heads[h])}}
+                                        for c in range(1, heads[h])},
+                          "per_class_dice": {HEADS[h][c - 1]: (None if np.isnan(dice[c])
+                                                               else round(float(dice[c]), 4))
+                                             for c in range(1, heads[h])}}
             vals = [res[h]["mIoU"] for h in heads if res[h]["mIoU"] is not None]
             res["mIoU"] = round(float(np.mean(vals)), 4) if vals else None
+            dvals = [res[h]["mDice"] for h in heads if res[h]["mDice"] is not None]
+            res["mDice"] = round(float(np.mean(dvals)), 4) if dvals else None
             res["boundary_F1_tol%d" % tol] = round(float(np.mean(bf)), 4) if bf else 0.0
             return res
 
@@ -179,14 +208,15 @@ def main():
         ckpt = a.out.replace(".json", "_s%d.pt" % sd)
         for ep in range(1, a.epochs + 1):
             net.train(); tot = 0.0; nb = 0; t0 = time.time()
-            for x, y, v in dl:
-                x = x.to(DEV); y = {h: v_.to(DEV) for h, v_ in y.items()}; v = v.to(DEV)
+            for x, y, pad, vh in dl:
+                x = x.to(DEV); y = {h: v_.to(DEV) for h, v_ in y.items()}
+                vh = {h: v_.to(DEV) for h, v_ in vh.items()}
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                     o = net(x)
                     parts = []
                     for h in heads:
-                        t = torch.where(v, y[h], torch.full_like(y[h], -1))
+                        t = torch.where(vh[h], y[h], torch.full_like(y[h], -1))
                         parts.append(F.cross_entropy(o[h], t, weight=cw[h], ignore_index=-1))
                     loss = sum(parts) / len(parts)
                 loss.backward(); opt.step()
@@ -195,7 +225,7 @@ def main():
             r = evaluate(dlv)
             m = r["mIoU"]
             hist_out.append({"epoch": ep, "loss": tot / max(1, nb), "val_mIoU": m})
-            if m > best:
+            if m is not None and m > best:
                 best = m; torch.save({"model": net.state_dict()}, ckpt)
             if ep % 10 == 0 or ep == 1 or ep == a.epochs:
                 print("  ep%3d loss=%.4f val_mIoU=%.4f (%.1fs)" % (
@@ -205,21 +235,31 @@ def main():
                      "test": evaluate(dlt), "history": hist_out})
         print("  [seed %d] val=%.4f" % (sd, best), flush=True)
 
+    _ms = mean_std          # 空头过滤在 common.mean_std 里，selfcheck 直接测它
+
     def agg(key, field):
-        v = [r[key][field] for r in runs if field in r.get(key, {})]
-        return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4), "n": len(v)} if v else None
+        # 空头可能是 None，不过滤会让 np.mean 抛 TypeError
+        return _ms([r[key].get(field) for r in runs if field in r.get(key, {})])
 
-    def agg_head(key, h):
-        v = [r[key][h]["mIoU"] for r in runs if h in r.get(key, {})]
-        return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4), "n": len(v)} if v else None
+    def agg_head(key, h, field="mIoU"):
+        return _ms([r[key][h].get(field) for r in runs if h in r.get(key, {})])
 
+    # 划分用的面板 id / 图版号一起写进结果：没有它，别人无法复现这次对比，
+    # 也无法判断两次运行是不是同一批图（v5 之前只记 split 名字）。
+    sp_ref = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
+        else rsdata.specimen_groups(coco, seed=a.split_seed)
     out = {"task": "multitask", "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
            "epochs": a.epochs, "heads": heads, "runs": runs,
+           "split_ids": {k: sorted(v) for k, v in sp_ref.items()},
+           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed),
            "val_mIoU": agg("val", "mIoU"), "test_mIoU": agg("test", "mIoU"),
+           "val_mDice": agg("val", "mDice"), "test_mDice": agg("test", "mDice"),
            "val_bF1_tol1": agg("val", "boundary_F1_tol1"),
            "test_bF1_tol1": agg("test", "boundary_F1_tol1"),
            "per_head_val": {h: agg_head("val", h) for h in heads},
-           "per_head_test": {h: agg_head("test", h) for h in heads}}
+           "per_head_test": {h: agg_head("test", h) for h in heads},
+           "per_head_val_dice": {h: agg_head("val", h, "mDice") for h in heads},
+           "per_head_test_dice": {h: agg_head("test", h, "mDice") for h in heads}}
     json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("== multitask/%s seeds=%s split_seed=%d ==" % (a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1"):

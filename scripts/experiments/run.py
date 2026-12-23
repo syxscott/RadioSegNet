@@ -27,24 +27,13 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
-from common import SegDS, AttrDS, iou_table, boundary_f1, IoUAccumulator, REPO_ROOT
+from common import (SegDS, AttrDS, iou_table, boundary_f1, IoUAccumulator,
+                    macro_f1, mean_std, REPO_ROOT)
 from rsmodel import UNet, AttrNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
-# seg 任务用的类：core 6 类（像素级互斥）+ 可选 stuff
-CORE_CLASSES = ["shell", "apical_portion", "ventral_wing", "dorsal_wing", "spine", "aperture"]
-
-
-def seg_label_map(multi_i, names, include_stuff):
-    """core 6 类 + 可选 ignore_region -> 单通道（1..k）。"""
-    classes = CORE_CLASSES + (["ignore_region"] if include_stuff else [])
-    out = np.zeros(multi_i.shape[1:], dtype=np.uint8)
-    # ignore_region 最低优先（先写），core 类后写覆盖它
-    order = (["ignore_region"] if include_stuff else []) + CORE_CLASSES
-    for cname in order:
-        out[multi_i[names.index(cname)]] = classes.index(cname) + 1
-    return out, classes
+from common import CORE_CLASSES, seg_label_map
 
 
 def masked_targets(y, valid, drop_idx=None):
@@ -61,27 +50,23 @@ def train_seg(a, seed):
     sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
         else rsdata.specimen_groups(coco, seed=a.split_seed)
     # --ignore-stuff 的语义：ignore_region **既不当类、也不当背景**，
-    # 而是从有效区里整块 mask 掉（否则它会被当成背景负样本，逼模型把邻标本判成非壳体）。
+    # 而是从 valid 掩膜里整块扣掉（否则它会被当成背景负样本，逼模型把邻标本判成非壳体）。
+    # **注意**：不能把扣掉后的掩膜传给 SegDS 当 pad 用 —— 那会把输入图像涂黑（GT 泄漏）。
     include_stuff = not a.ignore_stuff
     labs = np.stack([seg_label_map(multi[i], names, include_stuff)[0]
                      for i in range(len(ids))])
     classes = seg_label_map(multi[0], names, include_stuff)[1]
     n_cls = len(classes) + 1
-    stuff_idx = classes.index("ignore_region") + 1 if include_stuff else None
+    exclude = multi[:, names.index("ignore_region")] if a.ignore_stuff else None
 
-    if a.ignore_stuff:
-        # 把 ignore_region 像素从有效区里扣掉
-        stuff_mask = multi[:, names.index("ignore_region")]
-        masks = masks & (~stuff_mask)
-
-    tr = SegDS(imgs, labs, masks, ids, set(sp["train"]), augment=True)
-    va = SegDS(imgs, labs, masks, ids, set(sp["val"]))
-    te = SegDS(imgs, labs, masks, ids, set(sp["test"]))
+    tr = SegDS(imgs, labs, masks, ids, set(sp["train"]), augment=True, exclude=exclude)
+    va = SegDS(imgs, labs, masks, ids, set(sp["val"]), exclude=exclude)
+    te = SegDS(imgs, labs, masks, ids, set(sp["test"]), exclude=exclude)
 
     # 类别权重直方图必须用 masks 过滤补零区，否则 32.8% 的黑边会拉偏 freq
     tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
     hist = np.bincount(labs[tr_idx][masks[tr_idx]].ravel(), minlength=n_cls).astype(np.float64)
-    w = class_weights(hist, n_cls, a.class_weight, stuff_idx)
+    w = class_weights(hist, n_cls, a.class_weight)
     cw = torch.tensor(w, dtype=torch.float32, device=DEV)
 
     net = UNet(n_cls, base=a.base).to(DEV)
@@ -96,27 +81,25 @@ def train_seg(a, seed):
         net.eval()
         acc = IoUAccumulator(n_cls)      # 全数据集像素级累计，不是逐图均值
         with torch.no_grad():
-            for x, y, v in loader:
+            for x, y, pad, valid in loader:
                 x = x.to(DEV)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                     o = net(x)
-                p = o.float().argmax(1).cpu().numpy(); g = y.numpy(); vv = v.numpy()
+                p = o.float().argmax(1).cpu().numpy(); g = y.numpy(); vv = valid.numpy()
                 for a_, b_, v_ in zip(p, g, vv):
                     acc.add(a_, b_, v_)
         iou, dice, pres = acc.result()
-        if stuff_idx is not None:
-            pres[stuff_idx] = False
         return iou, dice, pres
 
     best = -1.0; hist_out = []
     for ep in range(1, a.epochs + 1):
         net.train(); tot = 0.0; nb = 0; t0 = time.time()
-        for x, y, v in dl:
-            x = x.to(DEV); y = y.to(DEV); v = v.to(DEV)
+        for x, y, pad, valid in dl:
+            x = x.to(DEV); y = y.to(DEV); valid = valid.to(DEV)
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                 o = net(x)
-                t = masked_targets(y, v, stuff_idx)
+                t = torch.where(valid, y, torch.full_like(y, -1))
                 loss = F.cross_entropy(o, t, weight=cw, ignore_index=-1)
             loss.backward(); opt.step()
             tot += loss.item(); nb += 1
@@ -171,12 +154,12 @@ def train_boundary(a, seed):
     def evaluate(loader):
         net.eval(); ds = []; f1s = []; ps = []; rs = []; f1s2 = []
         with torch.no_grad():
-            for x, y, v in loader:
+            for x, y, pad, valid in loader:
                 x = x.to(DEV)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                     o = net(x)
                 p = (o.float().argmax(1) > 0).cpu().numpy().astype(np.uint8)
-                g = y.numpy().astype(np.uint8); vv = v.numpy()
+                g = y.numpy().astype(np.uint8); vv = valid.numpy()
                 for a_, b_, v_ in zip(p, g, vv):
                     if b_.sum() == 0: continue
                     # Dice 也必须用同一个有效区，否则与 boundary_f1 口径不一致
@@ -192,12 +175,12 @@ def train_boundary(a, seed):
     best = -1.0; hist_out = []
     for ep in range(1, a.epochs + 1):
         net.train(); tot = 0.0; nb = 0; t0 = time.time()
-        for x, y, v in dl:
-            x = x.to(DEV); y = y.to(DEV); v = v.to(DEV)
+        for x, y, pad, valid in dl:
+            x = x.to(DEV); y = y.to(DEV); valid = valid.to(DEV)
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                 o = net(x)
-                t = masked_targets(y, v)
+                t = torch.where(valid, y, torch.full_like(y, -1))
                 loss = F.cross_entropy(o, t, weight=pos_w, ignore_index=-1)
             loss.backward(); opt.step()
             tot += loss.item(); nb += 1
@@ -237,6 +220,12 @@ def train_attr(a, seed):
         tasks[t] = {"vals": vals, "map": {v: i for i, v in enumerate(vals)}}
     if not tasks:
         return {"task": "attr", "split": a.split, "seed": seed, "error": "no evaluable attribute"}
+    # 在 val / test 内退化成常量的属性：macroF1 恒为 1.0（模型预测什么都是它），
+    # 混进均值只会虚高，而且不同划分之间不可比。**选模与汇总都必须排除**。
+    degen = {"val": rsdata.attribute_degenerate(coco, sp["val"]),
+             "test": rsdata.attribute_degenerate(coco, sp["test"])}
+    degen_val = {t[0] for t in degen["val"]}
+    degen_test = {t[0] for t in degen["test"]}
     tr = AttrDS(imgs, masks, ids, set(sp["train"]), rows, tasks, augment=True)
     va = AttrDS(imgs, masks, ids, set(sp["val"]), rows, tasks)
     te = AttrDS(imgs, masks, ids, set(sp["test"]), rows, tasks)
@@ -250,29 +239,51 @@ def train_attr(a, seed):
     dlt = DataLoader(te, batch_size=a.bs, num_workers=4, persistent_workers=True)
 
     def evaluate(loader):
-        net.eval(); out = {t: ([], []) for t in tasks}
+        """逐属性 acc / macroF1。
+
+        **v5 修复**：
+          * 主干改成掩膜池化，必须把 valid 传进 net（原来 `net(x)` 把补零区也池化进去）。
+          * macroF1 **只在 GT 中出现过的类上平均**。原来对全词表计 0 ——
+            某个只在 2 张图里出现的取值会把上限压到 2/n_cls，属性之间不可比。
+            `macroF1_all` 保留全词表口径，便于对照。
+        """
+        net.eval(); pairs = {t: ([], []) for t in tasks}
         with torch.no_grad():
-            for x, y, v in loader:
-                x = x.to(DEV)
+            for x, y, valid in loader:
+                x = x.to(DEV); valid = valid.to(DEV)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
-                    o = net(x)
+                    o = net(x, valid)
                 for t in tasks:
-                    p = o[t].argmax(1).cpu().numpy(); g = y[t].numpy(); m = g >= 0
-                    out[t][0].extend(p[m].tolist()); out[t][1].extend(g[m].tolist())
+                    g = y[t].numpy(); m = g >= 0        # -1 = 该面板没有这个属性
+                    if not m.any():
+                        continue
+                    pairs[t][0].append(o[t].argmax(1).cpu().numpy()[m])
+                    pairs[t][1].append(g[m])
         r = {}
-        for t in tasks:
-            p = np.array(out[t][0]); g = np.array(out[t][1])
-            if len(g) == 0:
-                r[t] = {"acc": None, "macroF1": None, "n": 0}
+        for t, (ps, gs) in pairs.items():
+            if not gs:
+                r[t] = {"acc": None, "macroF1": None, "macroF1_all": None,
+                        "n": 0, "classes_present": []}
                 continue
-            acc = float((p == g).mean())
-            f1s = []
-            for c in range(len(tasks[t]["vals"])):
-                tp = ((p == c) & (g == c)).sum()
-                fp = ((p == c) & (g != c)).sum(); fn = ((p != c) & (g == c)).sum()
-                f1s.append(2 * tp / max(1, 2 * tp + fp + fn))
-            r[t] = {"acc": round(acc, 4), "macroF1": round(float(np.mean(f1s)), 4), "n": int(len(g))}
+            p = np.concatenate(ps); g = np.concatenate(gs)
+            n_cls = len(tasks[t]["vals"])
+            f1p, f1a, pres = macro_f1(p, g, n_cls)
+            r[t] = {"acc": round(float((p == g).mean()), 4),
+                    "macroF1": None if f1p is None else round(f1p, 4),
+                    "macroF1_all": round(f1a, 4),
+                    "n": int(len(g)),
+                    "classes_present": [tasks[t]["vals"][c] for c in pres]} 
         return r
+
+    def attr_macro_f1(res, exclude=()):
+        """跨属性平均 macroF1，排除在该 split 内退化成常量的属性。
+
+        **不要叫 macro_f1** —— 模块级已从 common 导入同名函数（逐类 F1），
+        嵌套函数会把它遮蔽，evaluate() 里那 3 参调用会 TypeError。
+        """
+        vals = [res[t]["macroF1"] for t in res
+                if t not in exclude and res[t].get("macroF1") is not None]
+        return float(np.mean(vals)) if vals else None
 
     best = -1.0; hist_out = []
     for ep in range(1, a.epochs + 1):
@@ -281,7 +292,7 @@ def train_attr(a, seed):
             x = x.to(DEV); y = {k: v_.to(DEV) for k, v_ in y.items()}
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
-                o = net(x)
+                o = net(x, v.to(DEV))
                 parts = [F.cross_entropy(o[t], y[t], ignore_index=-1)
                          for t in tasks if (y[t] >= 0).any()]
                 if not parts:
@@ -291,8 +302,8 @@ def train_attr(a, seed):
             tot += loss.item(); nb += 1
         sched.step()
         r = evaluate(dlv)
-        vals = [r[t]["macroF1"] for t in tasks if r[t]["macroF1"] is not None]
-        m = float(np.mean(vals)) if vals else 0.0
+        m = attr_macro_f1(r, degen_val)
+        m = 0.0 if m is None else m
         hist_out.append({"epoch": ep, "loss": tot / max(1, nb), "val_macroF1": m})
         if m > best:
             best = m; torch.save({"model": net.state_dict(), "tasks": tasks}, a.ckpt)
@@ -300,22 +311,28 @@ def train_attr(a, seed):
             print("  ep%3d loss=%.4f val_macroF1=%.4f (%.1fs)" % (
                 ep, tot / max(1, nb), m, time.time() - t0), flush=True)
     ck = torch.load(a.ckpt, map_location=DEV); net.load_state_dict(ck["model"])
-    degen = {"val": rsdata.attribute_degenerate(coco, sp["val"]),
-             "test": rsdata.attribute_degenerate(coco, sp["test"])}
+    val_r = evaluate(dlv); test_r = evaluate(dlt)
     res = {"task": "attr", "split": a.split, "seed": seed, "split_seed": a.split_seed,
            "best_val_macroF1": best, "epochs": a.epochs,
            "evaluable_attributes": ev, "degenerate": degen,
+           "degenerate_attributes_val": sorted(degen_val),
+           "degenerate_attributes_test": sorted(degen_test),
            "task_values": {k: v["vals"] for k, v in tasks.items()}, "history": hist_out,
-           "val": evaluate(dlv), "test": evaluate(dlt)}
+           "val": val_r, "test": test_r,
+           "val_macroF1": attr_macro_f1(val_r, degen_val),
+           "test_macroF1": attr_macro_f1(test_r, degen_test)}
     return res
 
 
-def class_weights(hist, n_cls, mode, stuff_idx=None):
+def class_weights(hist, n_cls, mode):
     """类别权重。
 
     none   : 全 1（真正的「不加权」；背景也 1，不搞 w[0]=0.05 那套隐式加权）
     median : median-frequency balancing
     sqrt   : 1/sqrt(freq)，v2 实测最好
+
+    **没有 stuff_idx 参数**：--ignore-stuff 是通过 valid 掩膜把 ignore_region
+    整块排除，不是把它的权重设成 0（设 0 会留一个永远不训练的死通道）。
     """
     if mode == "none":
         w = np.ones(n_cls)
@@ -331,8 +348,6 @@ def class_weights(hist, n_cls, mode, stuff_idx=None):
             w = np.clip(w, 0.05, 10.0)
         else:
             raise ValueError(mode)
-    if stuff_idx is not None:
-        w[stuff_idx] = 0.0
     return w / max(1e-9, w.sum()) * n_cls
 
 
@@ -373,10 +388,7 @@ def main():
     agg = {"task": a.task, "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
            "epochs": a.epochs, "class_weight": a.class_weight,
            "ignore_stuff": bool(a.ignore_stuff), "runs": runs}
-    def ms(vals):
-        v = [x for x in vals if x is not None and not (isinstance(x, float) and np.isnan(x))]
-        return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4),
-                "n": len(v)} if v else None
+    ms = mean_std       # 空头/空属性过滤在 common.mean_std 里，selfcheck 直接测它
     if a.task == "seg":
         agg["val_mIoU"] = ms([r.get("val_mIoU_present") for r in runs])
         agg["test_mIoU"] = ms([r.get("test_mIoU_present") for r in runs])
@@ -386,11 +398,11 @@ def main():
         agg["val_bF1_tol2"] = ms([r["val"]["boundary_F1_tol2"] for r in runs])
         agg["test_bF1_tol2"] = ms([r["test"]["boundary_F1_tol2"] for r in runs])
     else:
-        agg["val_macroF1"] = ms([r.get("best_val_macroF1") for r in runs])
-        agg["test_macroF1"] = ms([
-            float(np.mean([v["macroF1"] for v in r["test"].values()
-                           if v["macroF1"] is not None])) for r in runs
-            if "test" in r and any(v["macroF1"] is not None for v in r["test"].values())])
+        # 直接用 train_attr 里**已排除退化属性**的 val/test macroF1；
+        # 不要在这里对全词表重算一遍（会把恒定属性当 1.0 混进均值）。
+        agg["val_macroF1"] = ms([(r.get("val_macroF1") if r.get("val_macroF1") is not None
+                                  else r.get("best_val_macroF1")) for r in runs])
+        agg["test_macroF1"] = ms([r.get("test_macroF1") for r in runs])
     json.dump(agg, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("  == %s/%s seeds=%s split_seed=%d ==" % (a.task, a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1",

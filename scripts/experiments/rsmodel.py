@@ -110,7 +110,13 @@ class MultiHeadUNet(nn.Module):
 
 
 class AttrNet(nn.Module):
-    """共享卷积主干 + 多个属性头（每个头一个分类任务）。"""
+    """共享卷积主干 + 多个属性头（每个头一个分类任务）。
+
+    **v5 修复**：主干末尾原来是 `AdaptiveAvgPool2d(1)`，它把 letterbox 补零区
+    （占 32.8% 像素）也当特征一起平均进去了 —— 补零区恒为 0，等于给每个样本
+    的特征向量掺了三分之一的零。现在改成**掩膜平均池化**，只对有效像素求均值。
+    调用方必须传 `valid`（letterbox 有效区，形状 [N,1,H,W]）。
+    """
 
     def __init__(self, heads, width=32):
         super().__init__()
@@ -119,9 +125,14 @@ class AttrNet(nn.Module):
             DoubleConv(1, w), nn.MaxPool2d(2),
             DoubleConv(w, w * 2), nn.MaxPool2d(2),
             DoubleConv(w * 2, w * 4), nn.MaxPool2d(2),
-            DoubleConv(w * 4, w * 8), nn.AdaptiveAvgPool2d(1))
+            DoubleConv(w * 4, w * 8))
         self.heads = nn.ModuleDict({k: nn.Linear(w * 8, v) for k, v in heads.items()})
 
-    def forward(self, x):
-        z = self.body(x).flatten(1)
+    def forward(self, x, valid=None):
+        z = self.body(x)                       # [N, w*8, h', w']
+        if valid is None:
+            z = z.mean(dim=(2, 3))
+        else:
+            v = F.interpolate(valid.float().unsqueeze(1), size=z.shape[-2:], mode="nearest")
+            z = (z * v).sum(dim=(2, 3)) / v.sum(dim=(2, 3)).clamp(min=1.0)
         return {k: h(z) for k, h in self.heads.items()}
