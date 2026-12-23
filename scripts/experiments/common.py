@@ -12,8 +12,25 @@
 import os
 import numpy as np
 
-# 仓库根目录（不依赖当前工作目录）
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+def _find_root():
+    """定位仓库根目录（不依赖当前工作目录）。
+
+    兼容两种布局：
+      本地   <repo>/scripts/experiments/common.py  -> <repo>
+      远端   /root/radioseg/exp/common.py          -> /root/radioseg
+    判据是「该目录下存在 dataset/」，找不到就回退到上两级。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [os.path.dirname(os.path.dirname(here)),   # scripts/experiments -> repo
+             os.path.dirname(here),                     # exp -> radioseg
+             here]
+    for c in cands:
+        if os.path.isdir(os.path.join(c, "dataset")):
+            return c
+    return os.path.dirname(os.path.dirname(here))
+
+
+REPO_ROOT = _find_root()
 
 
 # ------------------------------------------------------------------ 编解码
