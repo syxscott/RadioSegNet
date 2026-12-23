@@ -203,7 +203,9 @@ def train_boundary(a, seed):
     ck = torch.load(a.ckpt, map_location=DEV); net.load_state_dict(ck["model"])
     res = {"task": "boundary", "split": a.split, "seed": seed, "split_seed": a.split_seed,
            "best_val_bF1_tol1": best, "epochs": a.epochs, "primary_metric": "boundary_F1_tol1",
-           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed), "history": hist_out}
+           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed,
+                                                dedup=not a.no_dedup),
+           "dedup": not a.no_dedup, "history": hist_out}
     for nm, loader in (("val", dlv), ("test", dlt)):
         d, f, p, r, f2 = evaluate(loader)
         res[nm] = {"boundary_F1_tol1": round(f, 4), "boundary_F1_tol2": round(f2, 4),
@@ -397,7 +399,7 @@ def main():
 
     agg = {"task": a.task, "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
            "epochs": a.epochs, "class_weight": a.class_weight,
-           "ignore_stuff": bool(a.ignore_stuff), "runs": runs}
+           "ignore_stuff": bool(a.ignore_stuff), "dedup": not a.no_dedup, "runs": runs}
     ms = mean_std       # 空头/空属性过滤在 common.mean_std 里，selfcheck 直接测它
     if a.task == "seg":
         agg["val_mIoU"] = ms([r.get("val_mIoU_present") for r in runs])

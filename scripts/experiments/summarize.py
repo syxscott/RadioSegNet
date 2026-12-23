@@ -83,6 +83,8 @@ def main():
     A("| literature | 592 | 88 | 22 | 跨文献（不同成像制度） | test 只有 14 标本 / 2 物种 |")
     A("| plateheldout | 507 | 37 | 57 | 同一图版的成像风格 | 同一标本跨图版出现 |")
     A("| specimen | 451 | 60 | 90 | 同一标本的多张图 | 同一图版上不同标本共享拍摄批次 |")
+    A("\n> 表中为默认 `DEDUP=1` 口径；`DEDUP=0`（`--no-dedup`）时仅 literature 的 train "
+      "变为 601（含 8 组与 val/test 同标本的面板），其余两行不变。\n")
 
     # 逐类 IoU（seg）—— **跨种子聚合**，不能只打印 runs[0]
     for k in sorted(R):
