@@ -164,11 +164,14 @@ def main():
             res = {}
             for h in heads:
                 arr = np.array(acc[h], dtype=np.float64)
+                if arr.ndim != 3:          # 该头一个 batch 都没跑到时跳过，不要崩
+                    continue
                 iou = np.nanmean(arr[:, :, 0], 0); dice = np.nanmean(arr[:, :, 1], 0)
                 pres = ~np.isnan(iou)
                 res[h] = {"mIoU": round(float(np.nanmean(iou[pres])), 4) if pres.any() else 0.0,
-                          "per_class": {HEADS[h][c - 1]: (None if np.isnan(iou[c]) else round(float(iou[c]), 4))
-                                        for c in range(1, heads[h])}}
+                          "per_class": {HEADS[h][c - 1]: (None if c >= len(iou) or np.isnan(iou[c])
+                                                          else round(float(iou[c]), 4))
+                                        for c in range(1, min(heads[h], len(iou)))}}
             res["boundary_F1_tol%d" % tol] = round(float(np.mean(bf)), 4) if bf else 0.0
             return res
 
@@ -201,7 +204,12 @@ def main():
             runs[-1]["test"]["mIoU"] if "mIoU" in runs[-1]["test"] else 0), flush=True)
 
     def agg(key, field):
-        v = [r[key][field] for r in runs if field in r[key]]
+        v = [r[key][field] for r in runs if field in r.get(key, {})]
+        return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4), "n": len(v)} if v else None
+
+    def agg_head(key, h):
+        # r[key][h] 是 {"mIoU":..., "per_class":{...}}，要取 mIoU
+        v = [r[key][h]["mIoU"] for r in runs if h in r.get(key, {})]
         return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4), "n": len(v)} if v else None
 
     out = {"task": "multitask", "split": a.split, "seeds": seeds, "epochs": a.epochs,
@@ -209,8 +217,8 @@ def main():
            "val_mIoU": agg("val", "mIoU"), "test_mIoU": agg("test", "mIoU"),
            "val_bF1_tol1": agg("val", "boundary_F1_tol1"),
            "test_bF1_tol1": agg("test", "boundary_F1_tol1"),
-           "per_head_val": {h: agg("val", h) for h in heads},
-           "per_head_test": {h: agg("test", h) for h in heads}}
+           "per_head_val": {h: agg_head("val", h) for h in heads},
+           "per_head_test": {h: agg_head("test", h) for h in heads}}
     json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("== multitask/%s seeds=%s ==" % (a.split, seeds))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1"):
