@@ -105,6 +105,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--force", action="store_true",
                     help="结果文件已存在时也重跑（默认跳过，便于断点续跑）")
+    ap.add_argument("--no-dedup", action="store_true",
+                    help="literature 划分下保留与 val/test 重复标本的面板（默认剔除）")
     a = ap.parse_args()
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     if os.path.exists(a.out) and not a.force:
@@ -133,8 +135,8 @@ def main():
     runs = []
     for sd in seeds:
         torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
-        sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
-            else rsdata.specimen_groups(coco, seed=a.split_seed)
+        sp = rsdata.split_ids(coco, a.split, seed=a.split_seed, dedup=not a.no_dedup) \
+            if a.split != "specimen" else rsdata.specimen_groups(coco, seed=a.split_seed)
         tr = MTDataset(imgs, head_labs, masks, ids, set(sp["train"]), augment=True,
                        head_valid=head_valid)
         va = MTDataset(imgs, head_labs, masks, ids, set(sp["val"]), head_valid=head_valid)
@@ -147,7 +149,9 @@ def main():
         cw = {}
         tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
         for h in heads:
-            hist = np.bincount(head_labs[h][tr_idx][masks[tr_idx]].ravel(),
+            # **用该头自己的有效区**，不是 masks：core 头扣掉了 ignore_region，
+            # 用 masks 会把 stuff 的像素算成 core 的背景，背景频次被抬高。
+            hist = np.bincount(head_labs[h][tr_idx][head_valid[h][tr_idx]].ravel(),
                                minlength=heads[h]).astype(np.float64)
             freq = hist / max(1, hist.sum())
             w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
@@ -177,7 +181,11 @@ def main():
                             acc[h].add(a_, b_, v_)
                     pb = (o["boundary"].float().argmax(1) > 0).cpu().numpy().astype(np.uint8)
                     gb = y["boundary"].numpy().astype(np.uint8)
-                    for a_, b_, v_ in zip(pb, gb, vv):
+                    # **显式取 boundary 头的 valid**：上面那个 for h in heads 循环结束后
+                    # vv 是最后一个头（stuff）的掩膜，直接复用会在 HEADS 顺序变化时
+                    # 悄悄用错掩膜。
+                    vvb = vh["boundary"].numpy()
+                    for a_, b_, v_ in zip(pb, gb, vvb):
                         if b_.sum() > 0:
                             bf.append(boundary_f1(a_, b_, tol, valid=v_)[0])
             res = {}
@@ -228,9 +236,16 @@ def main():
             if m is not None and m > best:
                 best = m; torch.save({"model": net.state_dict()}, ckpt)
             if ep % 10 == 0 or ep == 1 or ep == a.epochs:
-                print("  ep%3d loss=%.4f val_mIoU=%.4f (%.1fs)" % (
-                    ep, tot / max(1, nb), m, time.time() - t0), flush=True)
-        ck = torch.load(ckpt, map_location=DEV); net.load_state_dict(ck["model"])
+                # m 可能是 None（所有头在 val 上都没有 GT）—— 直接 %f 会 TypeError
+                print("  ep%3d loss=%.4f val_mIoU=%s (%.1fs)" % (
+                    ep, tot / max(1, nb), ("%.4f" % m) if m is not None else "n/a",
+                    time.time() - t0), flush=True)
+        # 一个 epoch 都没存下 ckpt（m 恒为 None）时不要 torch.load，否则 FileNotFoundError
+        if os.path.exists(ckpt):
+            ck = torch.load(ckpt, map_location=DEV); net.load_state_dict(ck["model"])
+        else:
+            print("  [seed %d] 警告：没有任何 epoch 优于初始值，ckpt 未生成，"
+                  "用最后一轮权重评估" % sd, flush=True)
         runs.append({"seed": sd, "best_val_mIoU": best, "val": evaluate(dlv),
                      "test": evaluate(dlt), "history": hist_out})
         print("  [seed %d] val=%.4f" % (sd, best), flush=True)
@@ -246,12 +261,14 @@ def main():
 
     # 划分用的面板 id / 图版号一起写进结果：没有它，别人无法复现这次对比，
     # 也无法判断两次运行是不是同一批图（v5 之前只记 split 名字）。
-    sp_ref = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
-        else rsdata.specimen_groups(coco, seed=a.split_seed)
+    sp_ref = rsdata.split_ids(coco, a.split, seed=a.split_seed, dedup=not a.no_dedup) \
+        if a.split != "specimen" else rsdata.specimen_groups(coco, seed=a.split_seed)
     out = {"task": "multitask", "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
            "epochs": a.epochs, "heads": heads, "runs": runs,
            "split_ids": {k: sorted(v) for k, v in sp_ref.items()},
-           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed),
+           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed,
+                                                dedup=not a.no_dedup),
+           "dedup": not a.no_dedup,
            "val_mIoU": agg("val", "mIoU"), "test_mIoU": agg("test", "mIoU"),
            "val_mDice": agg("val", "mDice"), "test_mDice": agg("test", "mDice"),
            "val_bF1_tol1": agg("val", "boundary_F1_tol1"),

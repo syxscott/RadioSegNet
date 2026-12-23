@@ -102,6 +102,8 @@ def main():
     ap.add_argument("--split-seed", type=int, default=20261223,
                     help="ft_pool/ft_eval 的切分种子（与训练种子独立，"
                          "保证各 seed 评的是同一批图）")
+    ap.add_argument("--no-dedup", action="store_true",
+                    help="保留与 val/test 重复标本的源域面板（默认剔除）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--force", action="store_true", help="结果已存在时也重跑")
     a = ap.parse_args()
@@ -115,7 +117,7 @@ def main():
     imgs, multi, masks, ids = rsdata.prepare(a.size)
     # 源域固定用 literature 划分的 train（xy2022），目标域固定 xiao2021 / xiao2017，
     # 与训练种子无关 —— 否则每个 seed 的源域都不一样，seed 方差里混进了数据方差。
-    sp = rsdata.split_ids(coco, "literature", seed=a.split_seed)
+    sp = rsdata.split_ids(coco, "literature", seed=a.split_seed, dedup=not a.no_dedup)
     if a.task == "boundary":
         labs = multi[:, names.index("shell_boundary")].astype(np.uint8)
         n_cls = 2
@@ -139,12 +141,15 @@ def main():
                       batch_size=a.bs, num_workers=4, persistent_workers=True)
 
     tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
+    # 直方图用**最终有效区**：seg 模式下 ignore_region 在 labs 里是 0，
+    # 不扣掉就会把它算成背景（v5 的 bug）。
+    valid_tr = masks[tr_idx] if exclude is None else (masks[tr_idx] & ~exclude[tr_idx])
     if a.task == "boundary":
         # 边界是二分类，用与 run.py 的 train_boundary 一致的 [1.0, 3.0]。
         # 不能套 sqrt 权重：二分类下前景占比约 4%，sqrt 会把正样本顶到背景的几十倍。
         cw = torch.tensor([1.0, 3.0], dtype=torch.float32, device=DEV)
     else:
-        hist = np.bincount(labs[tr_idx][masks[tr_idx]].ravel(), minlength=n_cls).astype(np.float64)
+        hist = np.bincount(labs[tr_idx][valid_tr].ravel(), minlength=n_cls).astype(np.float64)
         freq = hist / max(1, hist.sum())
         w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
         w = w / max(1e-9, w[freq > 0].mean())
@@ -206,6 +211,11 @@ def main():
                     pool = ft_pool[:]
                     random.Random(sd * 1000 + k).shuffle(pool)
                     # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序
+                    # k=1 时 BatchNorm 收到单样本会崩（bs 降到 1 也救不了）。
+                    # 直接跳过并说明，不要静默产出 NaN。
+                    if k < 2:
+                        print("  skip k=%d (< 2：BatchNorm 需要 >= 2 个样本)" % k, flush=True)
+                        continue
                     # **exclude 必须带上**：少样本微调同样不能把邻标本/比例尺
                     # 当负样本学（v5 漏了这一处，src/d_fe/d_te 都带了）。
                     sub = SegDS(imgs, labs, masks, ids, set(pool[:k]),

@@ -15,6 +15,8 @@ import rsdata
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--size", type=int, default=256)
+    ap.add_argument("--no-dedup", action="store_true",
+                    help="literature 划分下保留与 val/test 重复标本的面板（默认剔除）")
     ap.add_argument("--out", default="results/diag.json")
     a = ap.parse_args()
 
@@ -28,7 +30,7 @@ def main():
         if mode == "specimen":
             sp = rsdata.specimen_groups(coco, seed=20261223)
         else:
-            sp = rsdata.split_ids(coco, mode, seed=20261223)
+            sp = rsdata.split_ids(coco, mode, seed=20261223, dedup=not a.no_dedup)
         d = {}
         for nm in ("train", "val", "test"):
             pos = [idpos[v] for v in sp[nm]]

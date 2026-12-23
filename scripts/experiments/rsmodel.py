@@ -115,7 +115,9 @@ class AttrNet(nn.Module):
     **v5 修复**：主干末尾原来是 `AdaptiveAvgPool2d(1)`，它把 letterbox 补零区
     （占 32.8% 像素）也当特征一起平均进去了 —— 补零区恒为 0，等于给每个样本
     的特征向量掺了三分之一的零。现在改成**掩膜平均池化**，只对有效像素求均值。
-    调用方必须传 `valid`（letterbox 有效区，形状 [N,1,H,W]）。
+    调用方必须传 `valid`（letterbox 有效区）。**3 维 [N,H,W] 与 4 维
+    [N,1,H,W] 都接受** —— AttrDS 逐样本返回 [H,W]，DataLoader 批成 [N,H,W]，
+    这是训练时的真实形状。
     """
 
     def __init__(self, heads, width=32):
@@ -133,6 +135,12 @@ class AttrNet(nn.Module):
         if valid is None:
             z = z.mean(dim=(2, 3))
         else:
-            v = F.interpolate(valid.float().unsqueeze(1), size=z.shape[-2:], mode="nearest")
+            v = valid.float()
+            # AttrDS 逐样本返回 [H,W]，DataLoader 批成 [N,H,W]（3 维）；
+            # 直接传 [N,1,H,W]（4 维）也允许。**两种都要能吃**，
+            # 否则 unsqueeze 会多加一维，F.interpolate 直接报错。
+            if v.dim() == 3:
+                v = v.unsqueeze(1)
+            v = F.interpolate(v, size=z.shape[-2:], mode="nearest")
             z = (z * v).sum(dim=(2, 3)) / v.sum(dim=(2, 3)).clamp(min=1.0)
         return {k: h(z) for k, h in self.heads.items()}

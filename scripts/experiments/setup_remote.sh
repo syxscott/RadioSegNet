@@ -35,13 +35,14 @@ for t in seg boundary attr; do
 done
 
 echo "=== 4. 多头冒烟 ==="
-python3 run_mt.py --split plateheldout --seeds 0 --epochs 1 --size 64 --bs 8 \
+# --force：run_mt / adapt 默认「结果存在就跳过」，不加会让第二次冒烟静默跳过
+python3 run_mt.py --split plateheldout --seeds 0 --epochs 1 --size 64 --bs 8 --force \
   --out results/smoke_mt.json > logs/smoke_mt.log 2>&1 \
   && echo "  OK multitask" || { echo "  FAIL multitask"; tail -20 logs/smoke_mt.log; }
 
 echo "=== 5. 域适应冒烟 ==="
 python3 adapt.py --task seg --shots 0,4 --ft-lr 2e-4 --ft-epochs 2 \
-  --epochs 2 --size 64 --out results/smoke_adapt.json > logs/smoke_adapt.log 2>&1 \
+  --epochs 2 --size 64 --force --out results/smoke_adapt.json > logs/smoke_adapt.log 2>&1 \
   && echo "  OK adapt" || { echo "  FAIL adapt"; tail -20 logs/smoke_adapt.log; }
 
 echo "=== 6. 汇总冒烟 ==="

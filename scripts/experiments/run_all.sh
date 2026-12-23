@@ -21,6 +21,10 @@ BS=${BS:-12}
 JOBS=${JOBS:-3}
 ONLY=${ONLY:-all}
 FORCE=${FORCE:-0}
+# 1 = 剔除与 val/test 重复标本的 train 面板（默认，防评估泄漏）；0 = 保留。
+DEDUP=${DEDUP:-1}
+
+DEDUP_FLAG=""; [ "$DEDUP" = "1" ] || DEDUP_FLAG="--no-dedup"
 
 run_one() {
   local task=$1 split=$2 extra=$3 tag=$4
@@ -29,7 +33,8 @@ run_one() {
     echo "skip $out"; return 0
   fi
   if python3 run.py --task "$task" --split "$split" --seeds "$SEEDS" \
-      --split-seed "$SPLIT_SEED" --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" $extra \
+      --split-seed "$SPLIT_SEED" --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
+      $DEDUP_FLAG $extra \
       --out "$out" > "logs/${task}_${split}${tag}.log" 2>&1; then
     echo "done $out"
   else

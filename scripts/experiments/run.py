@@ -47,8 +47,8 @@ def masked_targets(y, valid, drop_idx=None):
 def train_seg(a, seed):
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
     imgs, multi, masks, ids = rsdata.prepare(a.size)
-    sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
-        else rsdata.specimen_groups(coco, seed=a.split_seed)
+    sp = rsdata.split_ids(coco, a.split, seed=a.split_seed, dedup=not a.no_dedup) \
+        if a.split != "specimen" else rsdata.specimen_groups(coco, seed=a.split_seed)
     # --ignore-stuff 的语义：ignore_region **既不当类、也不当背景**，
     # 而是从 valid 掩膜里整块扣掉（否则它会被当成背景负样本，逼模型把邻标本判成非壳体）。
     # **注意**：不能把扣掉后的掩膜传给 SegDS 当 pad 用 —— 那会把输入图像涂黑（GT 泄漏）。
@@ -63,9 +63,13 @@ def train_seg(a, seed):
     va = SegDS(imgs, labs, masks, ids, set(sp["val"]), exclude=exclude)
     te = SegDS(imgs, labs, masks, ids, set(sp["test"]), exclude=exclude)
 
-    # 类别权重直方图必须用 masks 过滤补零区，否则 32.8% 的黑边会拉偏 freq
+    # 类别权重直方图必须用**最终的有效区**：
+    #   * masks 过滤补零区（32.8% 黑边会拉偏 freq）；
+    #   * --ignore-stuff 时 ignore_region 在 labs 里是 0，不扣掉就会把它算成背景，
+    #     背景频次被抬高、前景权重被压低（v5 的 bug）。
     tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
-    hist = np.bincount(labs[tr_idx][masks[tr_idx]].ravel(), minlength=n_cls).astype(np.float64)
+    valid_tr = masks[tr_idx] if exclude is None else (masks[tr_idx] & ~exclude[tr_idx])
+    hist = np.bincount(labs[tr_idx][valid_tr].ravel(), minlength=n_cls).astype(np.float64)
     w = class_weights(hist, n_cls, a.class_weight)
     cw = torch.tensor(w, dtype=torch.float32, device=DEV)
 
@@ -117,24 +121,27 @@ def train_seg(a, seed):
     res = {"task": "seg", "split": a.split, "seed": seed, "split_seed": a.split_seed,
            "class_weight": a.class_weight, "ignore_stuff": bool(a.ignore_stuff),
            "classes": classes, "best_val_mIoU": best, "epochs": a.epochs,
-           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed),
-           "history": hist_out}
+           "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed,
+                                                dedup=not a.no_dedup),
+           "dedup": not a.no_dedup, "history": hist_out}
     for nm, loader in (("val", dlv), ("test", dlt)):
         iou, dice, pres = evaluate(loader)
         res[nm] = {classes[c - 1]: {"IoU": (None if np.isnan(iou[c]) else round(float(iou[c]), 4)),
                                     "Dice": (None if np.isnan(dice[c]) else round(float(dice[c]), 4)),
                                     "present_in_gt": bool(pres[c])}
                    for c in range(1, n_cls)}
-        res[nm + "_mIoU_present"] = round(float(np.nanmean(
-            [iou[c] for c in range(1, n_cls) if pres[c]])), 4)
+        # 空集保护：全空时 np.nanmean([]) 会写出非标准 NaN 到 JSON
+        _pi = [c for c in range(1, n_cls) if pres[c]]
+        res[nm + "_mIoU_present"] = (round(float(np.nanmean([iou[c] for c in _pi])), 4)
+                                     if _pi else 0.0)
     return res
 
 
 def train_boundary(a, seed):
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
     imgs, multi, masks, ids = rsdata.prepare(a.size)
-    sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
-        else rsdata.specimen_groups(coco, seed=a.split_seed)
+    sp = rsdata.split_ids(coco, a.split, seed=a.split_seed, dedup=not a.no_dedup) \
+        if a.split != "specimen" else rsdata.specimen_groups(coco, seed=a.split_seed)
     # 边界直接从逐类栈取，不再经过单通道
     blabs = multi[:, names.index("shell_boundary")].astype(np.uint8)
 
@@ -208,8 +215,8 @@ def train_attr(a, seed):
     coco = rsdata.load_coco()
     imgs, multi, masks, ids = rsdata.prepare(a.size)
     rows = rsdata.attributes(coco)
-    sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
-        else rsdata.specimen_groups(coco, seed=a.split_seed)
+    sp = rsdata.split_ids(coco, a.split, seed=a.split_seed, dedup=not a.no_dedup) \
+        if a.split != "specimen" else rsdata.specimen_groups(coco, seed=a.split_seed)
     ev = rsdata.evaluable_attributes(coco, sp["train"])
     tasks = {}
     for t in ev:
@@ -367,6 +374,9 @@ def main():
     ap.add_argument("--class-weight", default="none", choices=["none", "median", "sqrt"])
     ap.add_argument("--ignore-stuff", action="store_true",
                     help="把 ignore_region 从 loss 与指标里 mask 掉")
+    ap.add_argument("--no-dedup", action="store_true",
+                    help="literature 划分下保留与 val/test 重复标本的 train 面板"
+                         "（默认剔除，防评估泄漏）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ckpt", default=None)
     a = ap.parse_args()

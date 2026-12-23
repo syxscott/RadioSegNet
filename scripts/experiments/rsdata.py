@@ -20,6 +20,7 @@ shell_boundary（prio 8）又在 shell 内部，于是后写的类把先写的**
 """
 import os, io, json, random, re
 import numpy as np
+import cv2
 from PIL import Image
 
 from common import ann_to_mask, letterbox, letterbox_mask, REPO_ROOT
@@ -31,7 +32,39 @@ _CACHE = {}
 
 # 缓存 schema 版本：改这里会让旧缓存自动失效。
 # v5：shell_boundary 改成 letterbox 之后重算，旧缓存里的破碎边界必须作废。
-CACHE_SCHEMA = "v5-multi"
+# v5-multi2：掩膜缩放改用 float32 INTER_AREA（uint8 会把 <50% 前景的块舍入成 0），
+# 缓存里的掩膜全部变了，必须让旧缓存失效。
+CACHE_SCHEMA = "v5-multi2"
+
+# 细目标 / 折线类：缩小后只剩 1-2 px 宽，必须「块内有任意前景就保留」。
+FINE_CLASSES = ("transverse_band", "constriction", "caveal_rib", "pore", "surface_hollow")
+
+
+def _resize_mask(mask, size, fine=False):
+    """二值掩膜 letterbox 到 size×size。
+
+    **必须用 float32 做 INTER_AREA**：uint8 的 INTER_AREA 会把块均值四舍五入回
+    整数 —— 一个下采样块里前景占比 < 50% 时均值直接变 0。xiao2021 约 4 倍缩小，
+    1-2 px 宽的 `caveal_rib`、3×3 的 `pore` 占比只有 15%-40%，用 uint8 会被抹得
+    比 NEAREST 还狠（v5 引入的回归，已修）。
+
+    fine=True  （细目标/折线）: r > 0，块内有任意前景就保留。
+    fine=False （面状互斥类）: r >= 0.5，多数票，避免 shell 与 apical_portion
+                               在交界处互相膨胀 1 px 造成重叠。
+    """
+    m = np.asarray(mask, dtype=np.uint8)
+    h, w = m.shape
+    sc = min(size / float(h), size / float(w))
+    nh, nw = max(1, int(round(h * sc))), max(1, int(round(w * sc)))
+    if sc >= 1.0:                                   # 放大：NEAREST 不丢像素
+        r = cv2.resize(m, (nw, nh), interpolation=cv2.INTER_NEAREST)
+    else:
+        r = cv2.resize(m.astype(np.float32), (nw, nh), interpolation=cv2.INTER_AREA)
+        r = ((r > 0.0) if fine else (r >= 0.5)).astype(np.uint8)
+    out = np.zeros((size, size), dtype=np.uint8)
+    y0, x0 = (size - nh) // 2, (size - nw) // 2
+    out[y0:y0 + nh, x0:x0 + nw] = r
+    return out > 0
 
 
 def load_coco():
@@ -56,8 +89,10 @@ def prepare(size, force=False):
     masks : bool   [N, s, s]        有效区（letterbox 补零区为 False）
     ids   : list   与 imgs/multi/masks 下标严格对齐的 image_id
     """
-    key = (size, force)
-    if key in _CACHE:
+    # 内存缓存键**只含 size**：带 force 会让「先 force=True 再 force=False」
+    # 漏命中，也会让同一进程内第二次 force=True 直接返回旧结果而不重算。
+    key = size
+    if not force and key in _CACHE:
         return _CACHE[key]
     os.makedirs(CACHE_DIR, exist_ok=True)
     # 缓存名里带 annotations.json 的短哈希：重建数据集后旧缓存自动失效，
@@ -82,34 +117,22 @@ def prepare(size, force=False):
     for a in coco["annotations"]:
         byimg.setdefault(a["image_id"], []).append(a)
 
+    names_c = [c["name"] for c in cats]
     imgs, multi, masks, ids = [], [], [], []
     for im in sorted(coco["images"], key=lambda x: x["id"]):
         H, W = im["height"], im["width"]
         m = np.zeros((len(cats), H, W), dtype=bool)
         for a in byimg.get(im["id"], []):
             m[idx[a["category_id"]]] |= (ann_to_mask(a["segmentation"], H, W) > 0)
-        # 细目标（transverse_band / constriction / caveal_rib / pore / surface_hollow）
-        # 在 xiao2021（约 1000 px -> 256）下用 NEAREST 会大量断裂/消失。
-        # 缩小时改用 INTER_AREA 再阈值化，能保住细结构；放大时仍用 NEAREST。
-        import cv2
-        def _rs(mask):
-            h, w = mask.shape
-            s = min(size / float(h), size / float(w))
-            if s >= 1.0:
-                return letterbox(mask.astype(np.uint8), size, fill=0, is_label=True) > 0
-            nh, nw = max(1, int(round(h * s))), max(1, int(round(w * s)))
-            r = cv2.resize(mask.astype(np.uint8), (nw, nh), interpolation=cv2.INTER_AREA)
-            out = np.zeros((size, size), dtype=bool)
-            y0, x0 = (size - nh) // 2, (size - nw) // 2
-            out[y0:y0 + nh, x0:x0 + nw] = r > 0
-            return out
-        m = np.stack([_rs(m[c]) for c in range(len(cats))])
+        # 逐类缩放到 size×size。细目标走 float32 + r>0，面状类走 r>=0.5。
+        # **不要在 711 次循环里定义函数 / 重复 import**（v5 就是这么写的）。
+        m = np.stack([_resize_mask(m[c], size, fine=(names_c[c] in FINE_CLASSES))
+                      for c in range(len(cats))])
         # **边界必须在 letterbox 之后重算**：原始分辨率下 1 px 宽的 shell_boundary
         # 用 NEAREST 缩到 256（xiao2021 约 1/4 尺度）会丢 3/4 像素、碎成离散点；
         # 而 xy2022 原图只有 150-200 px，缩到 256 反而是放大。跨来源对比会失真。
         # 改成「shell 先 letterbox，再在 256 上做 3x3 腐蚀取壳壁带」，
         # 三个来源在模型输入分辨率下都是连续的 1 px 边界。
-        import cv2
         # m 的第 1 维就是 cats 的顺序，直接用位置索引（不要再过 idx，那是 category_id -> 位置）
         _names = [c["name"] for c in cats]
         sh = m[_names.index("shell")].astype(np.uint8)
@@ -159,15 +182,19 @@ def head_maps(multi_i, names, heads):
     return out
 
 
-def split_ids(coco, mode, seed=20261223, n_val=2, n_test=3, dedup=False):
+def split_ids(coco, mode, seed=20261223, n_val=2, n_test=3, dedup=True):
     """返回 dict('train'|'val'|'test' -> [image_id...])。
 
     **划分种子与训练种子是两件事**：这里默认 20261223（与 README/diag.py 一致），
     调用方若要多次重划分交叉验证，请显式传 split_seed，不要复用训练 seed。
 
-    dedup=True 时，从 train 里剔除与 val/test **重复标本**（duplicate_group）的面板。
-    literature 划分下有 8 组跨 split 重复（DUP003..007/009 跨 xiao2017<->xy2022，
-    DUP010/011 跨 xiao2021<->xy2022），不剔除就是评估泄漏。
+    **dedup 默认 True**：从 train 里剔除与 val/test **重复标本**（duplicate_group）
+    的面板。literature 划分下有 8 组跨 split 重复（DUP003..007/009 跨
+    xiao2017<->xy2022，DUP010/011 跨 xiao2021<->xy2022），不剔除就是评估泄漏。
+
+    v5 之前这个参数默认 False，而 run.py / run_mt.py / adapt.py / diag.py 都没传，
+    于是「防泄漏」只写在 docstring 里、从未生效。现在默认打开，用 --no-dedup 关掉。
+    只对 literature 生效（plateheldout / specimen 按构造就不会跨 split 重复）。
     """
     imgs = coco["images"]
     by_name = {im["file_name"].split("/", 1)[1]: im["id"] for im in imgs}
@@ -200,12 +227,12 @@ def split_ids(coco, mode, seed=20261223, n_val=2, n_test=3, dedup=False):
     raise ValueError(mode)
 
 
-def split_plates(coco, mode, seed=20261223, n_val=2, n_test=3):
+def split_plates(coco, mode, seed=20261223, n_val=2, n_test=3, dedup=True):
     byid = {im["id"]: im for im in coco["images"]}
     if mode == "specimen":
         sp = specimen_groups(coco, seed=seed)
     else:
-        sp = split_ids(coco, mode, seed=seed, n_val=n_val, n_test=n_test)
+        sp = split_ids(coco, mode, seed=seed, n_val=n_val, n_test=n_test, dedup=dedup)
     return {k: sorted({byid[v]["plate_id"] for v in ids}) for k, ids in sp.items()}
 
 

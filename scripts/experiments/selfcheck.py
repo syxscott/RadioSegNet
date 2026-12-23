@@ -55,11 +55,31 @@ for m in ("literature", "plateheldout", "indomain", "specimen"):
     sp = rsdata.split_ids(coco, m) if m != "specimen" else rsdata.specimen_groups(coco)
     tot = len(sp["train"]) + len(sp["val"]) + len(sp["test"])
     print("  %-13s train=%3d val=%3d test=%3d" % (m, len(sp["train"]), len(sp["val"]), len(sp["test"])))
-    expect = 711 if m == "literature" else 601
+    # literature 默认 dedup：601 -> 592（剔掉 9 个与 val/test 重复标本的 train 面板），
+    # 总覆盖 711 -> 702。其余划分仍是 601（plateheldout / indomain / specimen）。
+    expect = {"literature": 702}.get(m, 601)
     ck(tot == expect, "%s 划分覆盖 %d 面板，应为 %d" % (m, tot, expect))
     ck(len(set(sp["train"]) & set(sp["val"])) == 0, "%s train/val 相交" % m)
     ck(len(set(sp["train"]) & set(sp["test"])) == 0, "%s train/test 相交" % m)
     ck(len(set(sp["val"]) & set(sp["test"])) == 0, "%s val/test 相交" % m)
+
+print("=== dedup 是否真的剔除了跨 split 重复 ===")
+ck(sum(len(v) for v in rsdata.split_ids(coco, "literature", dedup=False).values()) == 711,
+   "dedup=False 时 literature 应覆盖全部 711 面板")
+_sp_lit = rsdata.split_ids(coco, "literature")
+_sp_raw = rsdata.split_ids(coco, "literature", dedup=False)
+_byid = {im["id"]: im for im in coco["images"]}
+_held = set()
+for _k in ("val", "test"):
+    for _i in _sp_lit[_k]:
+        _held.add(_byid[_i].get("duplicate_group") or "")
+_held.discard("")
+_leak = [i for i in _sp_lit["train"] if (_byid[i].get("duplicate_group") or "") in _held]
+ck(len(_leak) == 0, "literature 划分仍跨 split 重复: %d 个面板" % len(_leak))
+ck(len(_sp_raw["train"]) > len(_sp_lit["train"]),
+   "dedup 没有剔除任何面板（开关没生效）")
+print("  literature train: %d (dedup) vs %d (no-dedup)，跨 split 重复面板 %d"
+      % (len(_sp_lit["train"]), len(_sp_raw["train"]), len(_leak)))
 
 print("=== 多种子划分是否不同 ===")
 sigs = set()
@@ -154,10 +174,20 @@ if torch is not None:
         print("  exclude: valid 扣掉 ignore_region %d px；输入图像与无 exclude 时逐像素相同"
               % int((padb.numpy() & s0.numpy()).sum()))
 
-        # 增强后 ignore_region 不能被整块清零（v5 曾把 exclude 当 pad 用，训练图被涂黑）
-        ds_aug = SegDS(imgs, labs, masks, ids, {int(ids[cand[0]])}, augment=True, exclude=stuff)
-        torch.manual_seed(0)
-        xc, _, _, _ = ds_aug[0]
+        # 增强后 ignore_region 不能被整块清零（v5 曾把 exclude 当 pad 用，训练图被涂黑）。
+        # **必须关掉几何变换**：否则 xc 与未变换的 s1 位置对不上，
+        # 量出来的是「错位的两个掩膜」，不是「被涂黑的 ignore_region」。
+        import random as _rnd0
+        _sv0 = (_rnd0.random, _rnd0.choice)
+        _rnd0.random = lambda: 0.9         # fh=False, fv=False（亮度抖动仍在）
+        _rnd0.choice = lambda seq: 0       # rk=0
+        try:
+            torch.manual_seed(0)
+            ds_aug = SegDS(imgs, labs, masks, ids, {int(ids[cand[0]])},
+                           augment=True, exclude=stuff)
+            xc, _, _, _ = ds_aug[0]
+        finally:
+            _rnd0.random, _rnd0.choice = _sv0
         s1 = stuff[ds_aug.idx[0]]
         raw = imgs[ds_aug.idx[0]].astype(np.float32) / 255.0
         fz = float((xc[0].numpy()[s1] == 0).mean())
@@ -226,10 +256,24 @@ if torch is not None:
     vfull = torch.ones(2, 1, 64, 64, dtype=torch.bool)
     ck(torch.allclose(an(x, vfull)["a"], o["a"], atol=1e-6),
        "AttrNet 掩膜池化在 valid 全 1 时与普通池化不等")
-    vq = torch.zeros(2, 1, 64, 64, dtype=torch.bool); vq[:, :, :32, :32] = True
-    xr = torch.zeros(2, 1, 64, 64); xr[:, :, 32:, :] = 1.0
-    ck(torch.allclose(an(xr, vq)["a"], an(torch.zeros_like(xr), vq)["a"], atol=1e-6),
-       "AttrNet 掩膜池化没有忽略 valid 之外的像素")
+    # **3 维 valid** 才是训练时的真实形状（AttrDS 逐样本 [H,W]，DataLoader 批成 [N,H,W]）
+    v3 = torch.ones(2, 64, 64, dtype=torch.bool)
+    ck(torch.allclose(an(x, v3)["a"], o["a"], atol=1e-6),
+       "AttrNet 不接受 3 维 valid（[N,H,W]）—— 训练第一个 batch 就会崩")
+    # 直接比对「掩膜池化」与手工实现的掩膜平均。
+    # 不能拿「valid 之外全 1 的输入」去比 —— 卷积本身会把 valid 外的像素卷进感受野，
+    # 那样比的是卷积，不是池化。
+    vq = torch.zeros(2, 64, 64, dtype=torch.bool); vq[:, :32, :32] = True   # 3 维
+    xr = torch.randn(2, 1, 64, 64)
+    with torch.no_grad():
+        zf = an.body(xr)
+        vv = torch.nn.functional.interpolate(vq.float().unsqueeze(1), size=zf.shape[-2:],
+                                             mode="nearest")
+        zm = (zf * vv).sum(dim=(2, 3)) / vv.sum(dim=(2, 3)).clamp(min=1.0)
+        exp = {k: h(zm) for k, h in an.heads.items()}
+    o3 = an(xr, vq)
+    ck(all(torch.allclose(o3[k], exp[k], atol=1e-6) for k in exp),
+       "AttrNet 的掩膜池化与手工掩膜平均不一致")
     print("  AttrNet ->", {k: tuple(v.shape) for k, v in o.items()}, "（掩膜池化 OK）")
 
     # run_mt 的空头聚合：GT 里一个类都没有时 mIoU 必须记 None，不能记 0.0

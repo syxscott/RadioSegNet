@@ -110,9 +110,14 @@ python scripts/run_all_audit.py
 
 | 划分 | train | val | test | 留出方式 |
 |---|---|---|---|---|
-| `literature` | 601 | 88 | 22 | 按文献隔离：train=xy2022 / val=xiao2021 / test=xiao2017 |
+| `literature` | 592 | 88 | 22 | 按文献隔离：train=xy2022 / val=xiao2021 / test=xiao2017 |
 | `plateheldout` | 507 | 37 | 57 | xy2022 内部按**图版整体**留出 |
 | `specimen` | 451 | 60 | 90 | xy2022 内部按**标本号**分组留出 |
+
+`literature` 的 train 是 **592** 而不是 601：默认 `dedup=True`，剔掉了 9 个与
+val/test **重复标本**（`duplicate_group`）的 xy2022 面板。不剔就是评估泄漏
+（DUP003–007/009 跨 xiao2017↔xy2022，DUP010/011 跨 xiao2021↔xy2022）。
+要还原成 601 加 `--no-dedup`。
 
 **`plateheldout` 与 `specimen` 防的是不同维度的泄漏，不能简单说谁「最严格」**：
 前者防「同一图版的成像风格」（同图版上的不同标本仍可能同批次拍摄），
