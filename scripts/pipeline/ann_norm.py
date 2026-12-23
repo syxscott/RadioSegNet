@@ -161,8 +161,9 @@ def recompute_boundary(images, anns, cat_name, cat_id, band_w=1):
     边界退化成整块壳（实测边界占壳面积 40.7%）。所以带宽必须固定在 1 px。
 
     代价：1 px 在不同分辨率下物理宽度不同（xy2022 约 0.98 um/px、xiao2017 无标定），
-    因此**边界 Dice 只在同一来源内可比**；跨来源比较请用容差边界 F1（容忍 2 px），
-    它在实验里是主指标。这一点必须写进 README。
+    因此**边界 Dice 只在同一来源内可比**；跨来源请对比容差边界 F1。实验里同时报告
+    bF1@tol1（主指标，容差核是 3x3 方形邻域）与 bF1@tol2（跨来源更稳，建议与 tol1
+    一起看）。这一点必须写进 README。
 
     返回 (new_anns, log)。已有的 shell_boundary 标注会被替换。
     """

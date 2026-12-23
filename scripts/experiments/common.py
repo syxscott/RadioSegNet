@@ -35,11 +35,22 @@ REPO_ROOT = _find_root()
 
 # ------------------------------------------------------------------ 编解码
 def decode_rle(seg, h, w):
-    """COCO 未压缩 RLE -> uint8 mask。**列优先**。"""
+    """COCO 未压缩 RLE -> uint8 mask。**列优先**。
+
+    严格校验：size 必须与 (h, w) 一致、counts 非负、总和必须等于 h*w。
+    以前只做 flat[pos:pos+c] = 1，坏 RLE 会静默截断成"部分掩膜"而不报错。
+    """
+    size = seg.get("size")
+    if size is not None and tuple(size) != (h, w):
+        raise ValueError("RLE size %r != image (%d, %d)" % (size, h, w))
+    counts = [int(c) for c in seg["counts"]]
+    if any(c < 0 for c in counts):
+        raise ValueError("RLE counts contain negative value")
+    if sum(counts) != h * w:
+        raise ValueError("RLE counts sum %d != h*w %d" % (sum(counts), h * w))
     flat = np.zeros(h * w, dtype=np.uint8)
     pos, val = 0, 0
-    for c in seg["counts"]:
-        c = int(c)
+    for c in counts:
         if val:
             flat[pos:pos + c] = 1
         pos += c

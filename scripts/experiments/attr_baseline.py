@@ -3,13 +3,17 @@
 
     python attr_baseline.py --out results/attr_majority_baseline.json
 
-每个 split（literature / plateheldout / specimen）的 train/val/test 下，
-对 10 个属性逐个算「永远预测多数类」的 accuracy 与 macroF1（口径与
-run.py 的 macro_f1 一致：只在 GT 出现过的类上平均）。**不看模型预测**，
-只依赖 dataset 与划分，因此与硬件/训练种子无关。
+两种口径：
 
-用途：判断属性模型是否真的学到了东西 —— 若模型 macroF1 不高于多数类基线，
-说明该属性上模型等同于常量预测。
+  * **train_majority（正式基线）**：多数类与类别词表都**只由 train 决定**；固定
+    预测该多数类，在 val / test 上评估。词表外（OOV）取值按 run.py 的同一规则剔除，
+    并记录 n_oov / oov_values / oov_ratio 以暴露「只剩多少样本可评」。macroF1 只在
+    GT 出现过的类上平均（同 common.macro_f1）。
+  * split_majority_descriptive：每个 split 各自取自己的多数类。**会用到 val/test
+    的标签分布，不能当预测基线**，只用于描述各 split 内部的类别分布。
+
+用途：模型 macroF1 不高于 train_majority 基线 -> 该属性上模型不优于常量预测。
+**不看模型预测**，只依赖 dataset 与划分，与硬件 / 训练种子无关。
 """
 import os, io, json, argparse
 from collections import Counter
@@ -18,7 +22,8 @@ import rsdata
 from common import macro_f1
 
 
-def majority_stats(values):
+def split_majority_stats(values):
+    """单个 split 内部的多数类统计（描述用，不是预测基线）。"""
     vals = [str(v) for v in values if v is not None]
     if not vals:
         return None
@@ -35,6 +40,38 @@ def majority_stats(values):
             "n_classes": len(vocab)}
 
 
+def train_majority_eval(train_vals, eval_vals):
+    """train 定词表 + 多数类，固定预测，在 eval 上评估（OOV 剔除并计数）。"""
+    tr = [str(v) for v in train_vals if v is not None]
+    if not tr:
+        return None
+    cnt = Counter(tr)
+    vocab = sorted(cnt)
+    idx = {v: i for i, v in enumerate(vocab)}
+    # 计数并列时取字典序最小者，保证可复现（Counter.most_common 依赖插入顺序）
+    maj = sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+    # 只统计「有标注」的样本（值为 None = 该面板未标这个属性，既不算 OOV 也不进评估）
+    raw = [str(v) for v in eval_vals if v is not None]
+    oov = Counter(v for v in raw if v not in idx)
+    kept = [v for v in raw if v in idx]
+    out = {"train_majority": maj, "train_vocab": vocab, "train_n": len(tr),
+           "n_total": len(raw), "n_kept": len(kept),
+           "n_oov": sum(oov.values()), "oov_values": dict(oov),
+           "oov_ratio": round(sum(oov.values()) / max(1, len(raw)), 4)}
+    if not kept:
+        out["majority_acc"] = None
+        out["majority_macroF1"] = None
+        return out
+    g = np.array([idx[v] for v in kept], dtype=np.int64)
+    p = np.full_like(g, idx[maj])
+    f1p, _f1a, _pres = macro_f1(p, g, len(vocab))
+    out["majority_acc"] = round(float((p == g).mean()), 4)
+    out["majority_macroF1"] = None if f1p is None else round(float(f1p), 4)
+    out["eval_majority"] = sorted(Counter(kept).items(),
+                                  key=lambda kv: (-kv[1], kv[0]))[0][0]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split-seed", type=int, default=20261223)
@@ -46,35 +83,46 @@ def main():
     rows = rsdata.attributes(coco)
     byid = {r["id"]: r for r in rows}
     out = {"split_seed": a.split_seed, "dedup": not a.no_dedup,
-           "definition": "constant majority-class predictor; macroF1 over GT-present classes",
+           "definition": ("majority class and vocabulary chosen on TRAIN only; "
+                          "fixed prediction evaluated on val/test; OOV excluded "
+                          "(same rule as run.py); macroF1 over GT-present classes"),
            "splits": {}}
     for mode in ("literature", "plateheldout", "specimen"):
         sp = (rsdata.specimen_groups(coco, seed=a.split_seed) if mode == "specimen"
               else rsdata.split_ids(coco, mode, seed=a.split_seed,
                                     dedup=not a.no_dedup))
-        m = {}
+        tm = {}
+        for k in rsdata.ATTR_KEYS:
+            tr = [byid[i].get(k) for i in sp["train"]]
+            if not any(v is not None for v in tr):
+                continue
+            va = train_majority_eval(tr, [byid[i].get(k) for i in sp["val"]])
+            te = train_majority_eval(tr, [byid[i].get(k) for i in sp["test"]])
+            tm[k] = {"train_majority": va["train_majority"], "val": va, "test": te}
+        sm = {}
         for nm in ("train", "val", "test"):
             sub = [byid[i] for i in sp[nm]]
-            m[nm] = {}
+            sm[nm] = {}
             for k in rsdata.ATTR_KEYS:
-                st = majority_stats([r.get(k) for r in sub])
+                st = split_majority_stats([r.get(k) for r in sub])
                 if st is not None:
-                    m[nm][k] = st
-        out["splits"][mode] = m
+                    sm[nm][k] = st
+        out["splits"][mode] = {"train_majority": tm,
+                               "split_majority_descriptive": sm}
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     with io.open(a.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)
     for mode in ("literature", "plateheldout", "specimen"):
-        print("==", mode)
-        for k in rsdata.ATTR_KEYS:
-            tr = out["splits"][mode]["train"].get(k)
-            va = out["splits"][mode]["val"].get(k)
-            te = out["splits"][mode]["test"].get(k)
+        print("==", mode, "(train-majority baseline)")
+        for k, v in out["splits"][mode]["train_majority"].items():
             def s(x):
-                return "—" if x is None else "%.4f(n=%d,acc=%.4f)" % (
-                    x["majority_macroF1"], x["n"], x["majority_acc"])
-            print("  %-20s val %-28s test %s" % (k, s(va), s(te)))
+                if x["majority_macroF1"] is None:
+                    return "-" if x["n_kept"] == 0 else "%.4f" % x["majority_macroF1"]
+                return "%.4f(n_kept=%d,oov=%d)" % (
+                    x["majority_macroF1"], x["n_kept"], x["n_oov"])
+            print("  %-20s maj=%-24s val %-28s test %s" % (
+                k, v["train_majority"], s(v["val"]), s(v["test"])))
     print("->", a.out, flush=True)
 
 

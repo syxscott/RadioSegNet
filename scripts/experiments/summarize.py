@@ -199,7 +199,7 @@ def main():
               "退化属性的 macroF1 仅在模型从不预测其它类时等于 1.0，一旦误报就会落在 "
               "[0,1)，仍会虚高且跨划分不可比。\n" % (dv or "无", dt or "无"))
         A("| 属性 | 取值 | val acc | val macroF1 | test acc | test macroF1 | n(test) | "
-          "多数类基线 test macroF1 |")
+          "多数类基线 test macroF1（train 多数类） |")
         A("|---|---|---|---|---|---|---|---|")
 
         def agg_attr(nm, t, field):
@@ -222,19 +222,36 @@ def main():
             if t in dt:
                 marks.append("test")
             label = "`%s`%s" % (t, (" †" + "/".join(marks)) if marks else "")
+            # 基线 = 只用 train 定多数类、固定预测 val/test（词表外取值同 run.py 剔除）
             bl = None
             if BL is not None:
-                bb = (BL.get("splits", {}).get(d.get("split", ""), {})
-                      .get("test", {}).get(t) or {})
+                tm = BL.get("splits", {}).get(d.get("split", ""), {}).get("train_majority", {})
+                bb = (tm.get(t) or {}).get("test") or {}
                 bl = bb.get("majority_macroF1")
-                if bl is not None:
+                if bb.get("n_total") == 0:
+                    bl = "—(无标注)"
+                elif bb.get("n_kept") == 0:
+                    bl = "—(全OOV %d/%d)" % (bb.get("n_oov", 0), bb.get("n_total", 0))
+                elif bl is not None:
                     bl = "%.4f" % bl
+                elif t in tm:
+                    bl = "—"
             A("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
                 label, "/".join(tv.get(t, [])), agg_attr("val", t, "acc"),
                 agg_attr("val", t, "macroF1"), agg_attr("test", t, "acc"),
                 agg_attr("test", t, "macroF1"),
                 ("%d" % round(sum(ns) / len(ns))) if ns else "-",
                 bl if bl is not None else "—"))
+        if BL is not None:
+            tm = BL.get("splits", {}).get(d.get("split", ""), {}).get("train_majority", {})
+            oov_notes = []
+            for t, ent in tm.items():
+                for nm in ("val", "test"):
+                    nn = (ent.get(nm) or {}).get("n_oov")
+                    if nn:
+                        oov_notes.append("%s/%s %d/%d" % (t, nm, nn, ent[nm]["n_total"]))
+            if oov_notes:
+                A("\n> 词表外取值（OOV，按 run.py 规则被剔除）: %s。" % "；".join(oov_notes))
 
     # 域适应
     for k in sorted(R):

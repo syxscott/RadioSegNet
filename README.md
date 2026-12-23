@@ -43,7 +43,10 @@ docs/
 ├── Xiao2017-肖异凡2022图版_参考标注报告.md
 ├── Xiao2021_FigS2-S5_参考标注报告.md
 ├── 基线实验报告_20261223.md            v1（已被 v2 取代，保留作问题溯源）
-└── 基线实验报告_v2_20261223.md         v2（规范化后数据集）
+├── 基线实验报告_v2_20261223.md         v2（规范化后数据集）
+├── 基线实验报告_v5_20261223.md         v5（15 组完整结果，当前口径）
+├── 外审意见回应_v5.md                  外审 34 条的逐条核实与处理
+└── 代码结构.md                         仓库快照（内嵌 README/报告正文）
 ```
 
 ---
@@ -175,8 +178,10 @@ test 有效 2 个（specimen_state/pore_status），只有 specimen_state 重叠
    xiao2017 test 仅 22 面板，统计功效不足
 5. 类别权重 val 选 `sqrt`、test 选 `none`（0.2328 vs 0.1971），但两组配置**不同硬件**（4080/torch 2.5 vs 3090/torch 2.9），
    差异同时含硬件因素，需同硬件补跑定论
-6. 属性任务多数未超过多数类基线：plateheldout `wing_side_verified` test 0.4146 = 基线 0.4146（塌到多数类）、
-   `dorsal_side` 0.3696 vs 0.3684；literature 两个有效属性均低于基线（见报告 §3.5/§5）
+6. 属性任务多数未超过多数类基线（基线 = **只用 train 定多数类**）：plateheldout `wing_side_verified`
+   test 0.4146 = 基线 0.4146（塌到多数类）、`dorsal_side` 0.3696 vs 0.3684；literature 两个有效
+   test 属性均低于基线（`specimen_state` 0.4585 vs 0.4762；`pore_status` 0.0698 vs 0.1026）；
+   literature val 的 `preservation`/`dimorphism_type` 几乎全是词表外取值（见报告 §3.5/§5）
 
 ### 历史：v2 结果（9 940 标注，旧口径）
 

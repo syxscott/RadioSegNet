@@ -11,6 +11,9 @@
 set -u
 cd "$(dirname "$0")"
 mkdir -p results logs
+# 失败作业名逐行追加；结束时非空则整体 exit 1，避免自动化把失败当成功。
+FAILS="logs/.failed"
+: > "$FAILS"
 
 EPOCHS=${EPOCHS:-60}
 SEEDS=${SEEDS:-0,1,2}
@@ -39,6 +42,8 @@ run_one() {
     echo "done $out"
   else
     echo "FAIL $out  (见 logs/${task}_${split}${tag}.log)"
+    echo "${task}_${split}${tag}" >> "$FAILS"
+    return 1
   fi
 }
 
@@ -49,6 +54,8 @@ run_bg() {
     echo "done ${name}"
   else
     echo "FAIL ${name}  (见 logs/${name}.log)"
+    echo "${name}" >> "$FAILS"
+    return 1
   fi
 }
 
@@ -111,7 +118,17 @@ echo "=== 诊断与汇总 ==="
 # diag 必须收到同一个 --size：它统计的是 letterbox 后的像素占比，
 # 用默认 256 而实验跑 512 时，class_pixel_pct 与实验结果对不上。
 # --split-seed / $DEDUP_FLAG 必须与上面各任务一致：diag 统计的是同一套划分。
-python3 diag.py --size "$SIZE" --split-seed "$SPLIT_SEED" $DEDUP_FLAG \
-  --out results/diag.json > logs/diag.log 2>&1
+if python3 diag.py --size "$SIZE" --split-seed "$SPLIT_SEED" $DEDUP_FLAG \
+    --out results/diag.json > logs/diag.log 2>&1; then
+  echo "done diag"
+else
+  echo "FAIL diag  (见 logs/diag.log)"
+  echo "diag" >> "$FAILS"
+fi
 python3 summarize.py --dir results --out results/report.md
+if [ -s "$FAILS" ]; then
+  echo "FAILED jobs:"
+  sort "$FAILS"
+  exit 1
+fi
 echo "ALL DONE"

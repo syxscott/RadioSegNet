@@ -197,6 +197,11 @@ def main():
             sd, z_fe[0], z_fe[1], z_te[0], z_te[1], time.time() - t0), flush=True)
         base_state = {k: v.clone() for k, v in net.state_dict().items()}
 
+        # 嵌套 shot：每个种子只打乱一次，k=4 的样本集是 k=8、k=16… 的前缀子集。
+        # 以前每个 k 各自按 sd*1000+k 重打乱，4-shot 与 8-shot 的样本身份无关，
+        # 曲线上的差异混入了「抽到哪些标本」的随机性。
+        shot_pool = ft_pool[:]
+        random.Random(sd * 1000 + 7).shuffle(shot_pool)
         grid = []
         for k in [int(x) for x in a.shots.split(",") if int(x) > 0]:
             if k > len(ft_pool):
@@ -207,8 +212,6 @@ def main():
             if k < 2:
                 print("  skip k=%d (< 2：BatchNorm 需要 >= 2 个样本)" % k, flush=True)
                 continue
-            pool = ft_pool[:]
-            random.Random(sd * 1000 + k).shuffle(pool)
             for lr in ft_lrs:
                 for ep in ft_eps:
                     net.load_state_dict(base_state)
@@ -216,7 +219,7 @@ def main():
                     # 同一 k 下各 (lr, ep) 必须用同一批少样本。
                     # **exclude 必须带上**：少样本微调同样不能把邻标本/比例尺
                     # 当负样本学（v5 漏了这一处，src/d_fe/d_te 都带了）。
-                    sub = SegDS(imgs, labs, masks, ids, set(pool[:k]),
+                    sub = SegDS(imgs, labs, masks, ids, set(shot_pool[:k]),
                                 augment=True, exclude=exclude)
                     fit(net, sub, ep, lr)
                     fe = evaluate(net, d_fe, n_cls, a.task)
