@@ -20,10 +20,14 @@ print("  panels=%d anns=%d classes=%d" % (len(coco["images"]), len(coco["annotat
 ck(len(coco["images"]) == 711, "面板数 != 711")
 ck(len(coco["annotations"]) == 9940, "标注数 != 9940（规范化后应为 9940）")
 
-imgs, labs, ids = rsdata.prepare(64, force=True, mode="letterbox")
+imgs, labs, masks, ids = rsdata.prepare(64, force=True, mode="letterbox")
 print("  imgs", imgs.shape, "labs", labs.shape)
 ck(imgs.shape == (711, 64, 64), "imgs shape 不对")
 ck(labs.shape == (711, 64, 64), "labs shape 不对")
+ck(masks.shape == (711, 64, 64), "masks shape 不对")
+ck(masks.dtype == bool, "masks 应为 bool")
+ck(0.5 < masks.mean() < 1.0, "补零区占比异常: %.3f" % masks.mean())
+print("  padding 占比: %.1f%%" % (100.0 * (1 - masks.mean())))
 ck(int(labs.max()) == len(names), "标签最大值 != 类别数")
 
 print("=== 划分 ===")

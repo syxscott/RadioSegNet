@@ -137,6 +137,39 @@ python scripts/run_all_audit.py
 
 ---
 
+## v3 修复（代码评审后）
+
+代码评审指出 v2 有若干会**静默出错**的问题，已修：
+
+| 问题 | 影响 | 修复 |
+|---|---|---|
+| **letterbox 补零区进了 loss 和指标** | 补零区占 **32.8%** 像素，黑边拉高背景 IoU、在边界任务里制造伪边缘 | `rsdata.prepare` 返回 `masks`，loss 用 `ignore_index=-1`、指标传 `valid=` |
+| **`ignore_region` 当普通类参与 mIoU** | stuff 类占 train 标注 40.2%，主导指标 | 新增 `--ignore-stuff`，把它从 loss 与指标里 mask 掉 |
+| **17 类用互斥 softmax，后写的类吞掉先写的** | `zone` 嵌套在 `core` 内部，小类被覆盖 | `run_mt.py` 按 `task_group` 拆 6 个头，各自独立 softmax |
+| **`adapt` 的 ft_pool/ft_eval 随机按面板切** | `xiao2021` 的 `S2_M`/`S2_N` 是同一标本，会分到两边 = 泄漏 | 新增 `rsdata.split_ids_specimen_disjoint`，按**标本号**分组切 |
+| **编解码/指标在 3 个文件里各写一份** | 改一处漏两处，横向对比静默失效 | 抽到 `common.py`（`decode_rle`/`encode_rle`/`iou_table`/`boundary_f1`/`SegDS`/`AttrDS`） |
+| **工作目录强耦合** | 必须 `cd scripts/experiments` 才能跑 | `common.REPO_ROOT` 用 `Path(__file__)` 定位 |
+| **属性可评估性只判 train** | test 退化成常量时 macroF1 失真 | `evaluable_attributes` 可传任意 id 集合；`attribute_degenerate` 检查 val/test |
+
+### 关于 `--shots 0,4,8,16,32` 的样本数
+
+抽的是 **`xiao2021`（88 面板）**，不是 `xiao2017`（22 面板）。
+`xiao2021` 按标本号切成 `ft_pool`/`ft_eval` 两半（各约 44 面板），所以 32-shot 放得下。
+`xiao2017` 只作最终 test，不参与微调。
+
+### 关于 `plateheldout` 与 `specimen` 的「严格性」
+
+两者防的是**不同维度**的泄漏，不能简单说谁更严格：
+
+| 划分 | 防什么 | 不防什么 |
+|---|---|---|
+| `plateheldout` | 同一图版的成像风格（SEM 批次/底噪/对比度） | 同一标本跨图版出现 |
+| `specimen` | 同一标本的多张图 | 同一图版上不同标本共享拍摄批次 |
+
+`literature` 两者都防（不同文献），但 test 只有 14 个独立标本、2 个物种，没有统计功效。
+
+---
+
 ## 许可
 
 代码采用 MIT（见 `LICENSE`）。

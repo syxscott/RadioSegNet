@@ -16,7 +16,7 @@ def main():
 
     coco = rsdata.load_coco()
     names = rsdata.class_names(coco)
-    imgs, labs, ids = rsdata.prepare(a.size)
+    imgs, labs, masks, ids = rsdata.prepare(a.size)
     idpos = {v: i for i, v in enumerate(ids)}
     out = {"size": a.size, "class_names": names, "splits": {}}
 
