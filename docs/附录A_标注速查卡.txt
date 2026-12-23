@@ -1,0 +1,19 @@
+RadioSegNet 标注速查卡 v1.0
+
+顺序: ignore -> shell -> apical_portion -> 腹翼 -> 背翼 -> 棘 -> aperture -> 辅助类 -> P1-P6 -> 属性
+
+铁律: (1) 翼/棘/顶端部 与 shell 互斥
+      (2) 棘不参与测量
+      (3) 无尺度不进测量集
+
+核心 7 类: shell | apical_portion | ventral_wing | dorsal_wing | spine | aperture | ignore_region
+辅助 5 类: transverse_band | surface_hollow | caveal_rib | constriction | pore
+
+P1 顶端部顶点(棘基部)
+P2 平行 P1-P4 的切线在腹侧切点
+P3 平行 P1-P5 的切线在背侧切点
+P4 壳体基部腹端    P5 壳体基部背端
+P6 P1 向 P4-P5 作垂线的垂足
+slimness = A2 + A3 - A1
+
+停手条件: 壳被纵切 / 翼棘难分 / 两个大开口 / 无焦点 / 无尺度
