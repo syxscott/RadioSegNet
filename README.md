@@ -129,29 +129,44 @@ val/test **重复标本**（`duplicate_group`）的 xy2022 面板。不剔就是
 
 ---
 
-## 基线结果（v5，RTX 4080）
+## 基线结果（v5，13 组已全部跑完）
 
 **先看这个。** v2 的数字（`seg` plateheldout test 0.1140 等）是在旧指标口径 +
 9 940 标注版本上跑的，**不能和 v5 直接比**（口径变更见报告 §4）。
+前 6 组跑在 RTX 4080 / torch 2.5.1，后 9 组（含 literature 三组）跑在 RTX 3090 / torch 2.9.1。
 
 | 作业 | 划分 | 种子 | val | test |
 |---|---|---:|---|---|
-| `seg` mIoU | plateheldout | 3 | 0.3652 ± 0.0177 | 0.1971 ± 0.0014 |
+| `seg` mIoU (sqrt) | plateheldout | 3 | 0.3652 ± 0.0177 | 0.1971 ± 0.0014 |
+| `seg` mIoU (none) | plateheldout | 3 | 0.2588 ± 0.0228 | 0.2328 ± 0.0089 |
+| `seg` mIoU (median) | plateheldout | 3 | 0.2319 ± 0.0271 | 0.1478 ± 0.0041 |
 | `seg` mIoU | specimen | 3 | 0.2898 ± 0.0035 | 0.2788 ± 0.0126 |
+| `seg` mIoU | literature | 3 | 0.1771 ± 0.0117 | 0.7652 ± 0.0124 ⁽*⁾ |
+| `boundary` bF1(tol=1) | literature | 5 | 0.7885 ± 0.0085 | 0.7928 ± 0.0533 |
+| `boundary` bF1(tol=1) | plateheldout | 5 | 0.8231 ± 0.0074 | 0.8171 ± 0.0051 |
 | `boundary` bF1(tol=1) | specimen | 5 | 0.8495 ± 0.0045 | 0.8596 ± 0.0076 |
-| `mt` mIoU | plateheldout | 2 | 0.2648 ± 0.0043 | 0.2596 ± 0.0004 |
+| `mt` mIoU（6 头等权） | plateheldout | 2 | 0.2648 ± 0.0043 | 0.2596 ± 0.0004 |
+| `mt` mIoU（6 头等权） | specimen | 2 | 0.2738 ± 0.0000 | 0.2725 ± 0.0008 |
+| `attr` macroF1 | literature | 3 | 0.4296 ± 0.0724 ⁽**⁾ | 0.2641 ± 0.0327 ⁽**⁾ |
+| `attr` macroF1 | plateheldout | 3 | 0.6574 ± 0.0070 | 0.5222 ± 0.0032 |
 | `attr` macroF1 | specimen | 3 | 0.6577 ± 0.0214 | 0.5841 ± 0.0481 |
+| `adapt` seg zero-shot | xy2022→xiao2021/xiao2017 | 2 | ft_eval 0.2176 | test 0.7844 |
+| `adapt` boundary zero-shot | xy2022→xiao2021/xiao2017 | 2 | ft_eval bF1 0.7928 | test bF1 0.8615 |
+
+⁽*⁾ literature 的 test（xiao2017，22 面板）core 6 类里 GT 只出现 `shell`/`spine`，
+test mIoU 只在 2 类上平均，val 在 6 类上平均，**两列不可比**。
+⁽**⁾ literature 的 val/test 有效属性集不同（val 3 个 / test 3 个，不重叠 2 个）。
 
 完整报告：`docs/基线实验报告_v5_20261223.md`。
 
 **v5 已知问题**：
 
-1. `ventral_wing` / `dorsal_wing` **完全没学到** —— val 上 GT 有 11 631 / 4 031 px，
-   模型预测 **0 px**（已直接核对预测直方图，不是指标 bug）
-2. `line` 头 mIoU = 0（`caveal_rib` 只占 0.0154% 像素）
-3. `region` 头接近 0（0.0168 / 0.0428）
-4. adapt 的 xiao2017 test（22 面板）**没有统计功效**，且微调是负迁移
-5. `literature` 划分本轮没重跑（dedup 改了规模）
+1. `ventral_wing` / `dorsal_wing` **基本没学到** —— 5 组 seg 配置（plateheldout sqrt/none/median、specimen、literature）几乎全 0；
+   仅 `cwmedian` 的 `ventral_wing` val 0.1420 ± 0.1537（极不稳定，test 0.0315）
+2. `line` 头几乎为 0（plateheldout 0；specimen 0.0066 / 0.0107），`caveal_rib` 只占 0.0154% 像素
+3. `region` 头偏低（plateheldout 0.0168 / 0.0428；specimen 0.1074 / 0.0917）
+4. adapt 的 xiao2017 test（22 面板）**没有统计功效**，且 seg/boundary 微调都是**负迁移**
+5. 类别权重 val 选 `sqrt`、test 选 `none`（0.2328 vs 0.1971），差异超过种子 std，需更多划分种子定论
 
 ### 历史：v2 结果（9 940 标注，旧口径）
 
