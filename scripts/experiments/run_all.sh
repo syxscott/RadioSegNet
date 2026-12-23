@@ -1,8 +1,8 @@
 #!/bin/bash
-# RadioSegNet 基线实验矩阵（v2）
+# RadioSegNet 基线实验矩阵（v4）
 #
 #   bash run_all.sh                 # 全矩阵
-#   EPOCHS=40 SEEDS=0,1,2 bash run_all.sh
+#   EPOCHS=60 SEEDS=0,1,2 bash run_all.sh
 #   ONLY=seg bash run_all.sh        # 只跑某个任务
 #   FORCE=1 bash run_all.sh         # 覆盖已有结果
 #
@@ -14,9 +14,11 @@ mkdir -p results logs
 
 EPOCHS=${EPOCHS:-60}
 SEEDS=${SEEDS:-0,1,2}
+SPLIT_SEED=${SPLIT_SEED:-20261223}
 SIZE=${SIZE:-256}
-BS=${BS:-16}
-JOBS=${JOBS:-6}
+BS=${BS:-12}
+# 单卡 16 GB：每个作业约 2.5-4 GB，JOBS 默认 3，别开 6。
+JOBS=${JOBS:-3}
 ONLY=${ONLY:-all}
 FORCE=${FORCE:-0}
 
@@ -27,8 +29,8 @@ run_one() {
     echo "skip $out"; return 0
   fi
   if python3 run.py --task "$task" --split "$split" --seeds "$SEEDS" \
-      --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" $extra --out "$out" \
-      > "logs/${task}_${split}${tag}.log" 2>&1; then
+      --split-seed "$SPLIT_SEED" --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" $extra \
+      --out "$out" > "logs/${task}_${split}${tag}.log" 2>&1; then
     echo "done $out"
   else
     echo "FAIL $out  (见 logs/${task}_${split}${tag}.log)"
@@ -37,23 +39,21 @@ run_one() {
 
 queue=()
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "seg" ]; then
-  queue+=("seg|literature|--class-weight none|")
-  queue+=("seg|plateheldout|--class-weight none|")
-  queue+=("seg|specimen|--class-weight none|")
-  queue+=("seg|plateheldout|--class-weight median|_cwmedian")
-  queue+=("seg|plateheldout|--class-weight sqrt|_cwsqrt")
-  queue+=("seg|plateheldout|--base 64|_b64")
+  queue+=("seg|literature|--class-weight sqrt --ignore-stuff|")
+  queue+=("seg|plateheldout|--class-weight sqrt --ignore-stuff|")
+  queue+=("seg|specimen|--class-weight sqrt --ignore-stuff|")
+  queue+=("seg|plateheldout|--class-weight none --ignore-stuff|_cwnone")
+  queue+=("seg|plateheldout|--class-weight median --ignore-stuff|_cwmedian")
 fi
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "boundary" ]; then
-  queue+=("boundary|literature|--class-weight none|")
-  queue+=("boundary|plateheldout|--class-weight none|")
-  queue+=("boundary|specimen|--class-weight none|")
-  queue+=("boundary|plateheldout|--base 64|_b64")
+  queue+=("boundary|literature|--class-weight sqrt|")
+  queue+=("boundary|plateheldout|--class-weight sqrt|")
+  queue+=("boundary|specimen|--class-weight sqrt|")
 fi
 if [ "$ONLY" = "all" ] || [ "$ONLY" = "attr" ]; then
-  queue+=("attr|literature|--class-weight none|")
-  queue+=("attr|plateheldout|--class-weight none|")
-  queue+=("attr|specimen|--class-weight none|")
+  queue+=("attr|literature|--class-weight sqrt|")
+  queue+=("attr|plateheldout|--class-weight sqrt|")
+  queue+=("attr|specimen|--class-weight sqrt|")
 fi
 
 echo "=== 队列 ${#queue[@]} 个作业，并行 $JOBS ==="
@@ -66,13 +66,25 @@ for item in "${queue[@]}"; do
 done
 wait
 
-echo "=== 域适应 ==="
-for task in seg boundary; do
-  python3 adapt.py --task "$task" --shots 0,4,8,16,32 \
-    --ft-lr 2e-4,1e-3 --ft-epochs 5,10 \
-    --out "results/adapt_${task}.json" > "logs/adapt_${task}.log" 2>&1 &
-done
-wait
+if [ "$ONLY" = "all" ] || [ "$ONLY" = "mt" ]; then
+  echo "=== 多头（按 task_group 拆头）==="
+  for split in plateheldout specimen; do
+    python3 run_mt.py --split "$split" --seeds "$SEEDS" --split-seed "$SPLIT_SEED" \
+      --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
+      --out "results/mt_${split}.json" > "logs/mt_${split}.log" 2>&1 &
+  done
+  wait
+fi
+
+if [ "$ONLY" = "all" ] || [ "$ONLY" = "adapt" ]; then
+  echo "=== 域适应 ==="
+  for task in seg boundary; do
+    python3 adapt.py --task "$task" --shots 0,4,8,16,32 \
+      --ft-lr 2e-4,1e-3 --ft-epochs 5,10 --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
+      --out "results/adapt_${task}.json" > "logs/adapt_${task}.log" 2>&1 &
+  done
+  wait
+fi
 
 echo "=== 诊断与汇总 ==="
 python3 diag.py --out results/diag.json > logs/diag.log 2>&1

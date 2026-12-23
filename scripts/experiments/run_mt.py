@@ -1,21 +1,28 @@
 # -*- coding: utf-8 -*-
-"""按 task_group 拆头的多任务分割实验。
+"""按 task_group 拆头的多任务分割实验（v4）。
 
     python run_mt.py --split plateheldout --seeds 0,1,2 --epochs 40
 
-**为什么拆头**：v2 实测 17 类一个头只有 4 类 IoU > 0（shell/spine/ignore_region/
-shell_boundary），其余 12 类全是 0。根因是这 17 类不是一个层级，且空间上互相重叠：
-  core     6 类（1 per specimen，本质是实例）
-  zone     4 类（嵌套在 core 内部，pseudothorax ⊂ apical_portion）
-  line     3 类（折线，像素极少）
-  region   2 类（多实例小目标，pore 中位面积仅 69 px）
-  boundary 1 类（shell 的派生表示）
-  stuff    1 类（ignore_region，占 train 标注 40.2%）
-单头 softmax 下，后写的类会覆盖先写的（`rsdata.prepare` 的 prio 顺序），
-小类被吞掉；拆头后每个头独立 softmax，互不抢梯度。
+**为什么拆头**：17 类不是一个层级，且空间上互相重叠。单头 softmax 下
+`rsdata.prepare()` 的写入顺序会让后写的类覆盖先写的 —— 实测 xiao2021 的
+`shell` 在单通道里残留 **0 px**（逐类 113 624 px）、`shell_boundary` 残留 **0 px**。
+拆头后每个头从**逐类二值栈**直接取自己的掩膜，互不覆盖。
+
+头划分:
+  core     shell / apical_portion / ventral_wing / dorsal_wing / spine / aperture
+  zone     pseudothorax / posterior_waist / pseudoabdomen / basal_skirt
+  line     transverse_band / constriction / caveal_rib
+  region   pore / surface_hollow
+  boundary shell_boundary
+  stuff    ignore_region
 
 **注意**：zone 类在空间上是 core 的子集，所以 zone 头的「背景」包含 shell 等。
 这是有意的 —— zone 头学的是「在壳内找分区」，不是「把像素分成 6 类」。
+
+**v4 修复**：`iou_table` 返回 (iou, dice, present) 三个长度为 n_cls 的一维数组，
+`np.array(acc)` 的形状是 (N, 3, n_cls)。v3 写成 `arr[:, :, 0]` 取到的是
+**第 0 类（背景）的三个指标**，长度恒为 3 —— mIoU 和 per_class 全是错数。
+现在改为 `arr[:, 0, :]` / `arr[:, 1, :]` / `arr[:, 2, :]`。
 """
 import os, io, json, time, argparse, random
 import numpy as np
@@ -38,18 +45,6 @@ HEADS = {
     "boundary": ["shell_boundary"],
     "stuff": ["ignore_region"],
 }
-
-
-def head_label_maps(labs, names):
-    """把 1..17 的全局标签图转成每个头的 1..k 标签图（0=背景）。"""
-    idx = {n: i + 1 for i, n in enumerate(names)}
-    out = {}
-    for h, classes in HEADS.items():
-        m = np.zeros_like(labs)
-        for k, cname in enumerate(classes, 1):
-            m[labs == idx[cname]] = k
-        out[h] = m
-    return out
 
 
 class MTDataset(Dataset):
@@ -87,6 +82,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", default="plateheldout")
     ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--split-seed", type=int, default=20261223)
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--bs", type=int, default=12)
     ap.add_argument("--size", type=int, default=256)
@@ -97,27 +93,30 @@ def main():
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
 
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
-    imgs, labs, masks, ids = rsdata.prepare(a.size)
-    hl = head_label_maps(labs, names)
+    imgs, multi, masks, ids = rsdata.prepare(a.size)
+    # 每个头的标签图从**逐类栈**直接切，不经过单通道
+    head_labs = {h: np.stack([rsdata.head_maps(multi[i], names, HEADS)[h]
+                              for i in range(len(ids))]) for h in HEADS}
     heads = {h: len(v) + 1 for h, v in HEADS.items()}
 
     seeds = [int(s) for s in a.seeds.split(",")]
     runs = []
     for sd in seeds:
         torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
-        sp = rsdata.split_ids(coco, a.split, seed=sd) if a.split != "specimen" \
-            else rsdata.specimen_groups(coco, "plateheldout", seed=sd)
-        tr = MTDataset(imgs, hl, masks, ids, set(sp["train"]), augment=True)
-        va = MTDataset(imgs, hl, masks, ids, set(sp["val"]))
-        te = MTDataset(imgs, hl, masks, ids, set(sp["test"]))
+        sp = rsdata.split_ids(coco, a.split, seed=a.split_seed) if a.split != "specimen" \
+            else rsdata.specimen_groups(coco, seed=a.split_seed)
+        tr = MTDataset(imgs, head_labs, masks, ids, set(sp["train"]), augment=True)
+        va = MTDataset(imgs, head_labs, masks, ids, set(sp["val"]))
+        te = MTDataset(imgs, head_labs, masks, ids, set(sp["test"]))
         dl = DataLoader(tr, batch_size=a.bs, shuffle=True, num_workers=4, drop_last=True,
                         persistent_workers=True)
         dlv = DataLoader(va, batch_size=a.bs, num_workers=4, persistent_workers=True)
         dlt = DataLoader(te, batch_size=a.bs, num_workers=4, persistent_workers=True)
 
         cw = {}
+        tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
         for h in heads:
-            hist = np.bincount(hl[h][[i for i, v in enumerate(ids) if v in set(sp["train"])]].ravel(),
+            hist = np.bincount(head_labs[h][tr_idx][masks[tr_idx]].ravel(),
                                minlength=heads[h]).astype(np.float64)
             freq = hist / max(1, hist.sum())
             w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
@@ -151,12 +150,16 @@ def main():
                 arr = np.array(acc[h], dtype=np.float64)
                 if arr.ndim != 3:
                     continue
-                iou = np.nanmean(arr[:, :, 0], 0); dice = np.nanmean(arr[:, :, 1], 0)
-                pres = ~np.isnan(iou)
-                res[h] = {"mIoU": round(float(np.nanmean(iou[pres])), 4) if pres.any() else 0.0,
-                          "per_class": {HEADS[h][c - 1]: (None if c >= len(iou) or np.isnan(iou[c])
+                # arr 形状 (N, 3, n_cls)：第 1 维是 [iou, dice, present]
+                iou = np.nanmean(arr[:, 0, :], 0)
+                dice = np.nanmean(arr[:, 1, :], 0)
+                pres = np.any(arr[:, 2, :] > 0, 0)
+                fg = [c for c in range(1, heads[h]) if pres[c]]
+                res[h] = {"mIoU": round(float(np.nanmean([iou[c] for c in fg])), 4) if fg else 0.0,
+                          "per_class": {HEADS[h][c - 1]: (None if np.isnan(iou[c])
                                                           else round(float(iou[c]), 4))
-                                        for c in range(1, min(heads[h], len(iou)))}}
+                                        for c in range(1, heads[h])}}
+            res["mIoU"] = round(float(np.mean([res[h]["mIoU"] for h in heads if h in res])), 4)
             res["boundary_F1_tol%d" % tol] = round(float(np.mean(bf)), 4) if bf else 0.0
             return res
 
@@ -178,7 +181,7 @@ def main():
                 tot += loss.item(); nb += 1
             sched.step()
             r = evaluate(dlv)
-            m = float(np.mean([r[h]["mIoU"] for h in heads if h in r]))
+            m = r["mIoU"]
             hist_out.append({"epoch": ep, "loss": tot / max(1, nb), "val_mIoU": m})
             if m > best:
                 best = m; torch.save({"model": net.state_dict()}, ckpt)
@@ -198,15 +201,15 @@ def main():
         v = [r[key][h]["mIoU"] for r in runs if h in r.get(key, {})]
         return {"mean": round(float(np.mean(v)), 4), "std": round(float(np.std(v)), 4), "n": len(v)} if v else None
 
-    out = {"task": "multitask", "split": a.split, "seeds": seeds, "epochs": a.epochs,
-           "heads": heads, "runs": runs,
+    out = {"task": "multitask", "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
+           "epochs": a.epochs, "heads": heads, "runs": runs,
            "val_mIoU": agg("val", "mIoU"), "test_mIoU": agg("test", "mIoU"),
            "val_bF1_tol1": agg("val", "boundary_F1_tol1"),
            "test_bF1_tol1": agg("test", "boundary_F1_tol1"),
            "per_head_val": {h: agg_head("val", h) for h in heads},
            "per_head_test": {h: agg_head("test", h) for h in heads}}
     json.dump(out, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    print("== multitask/%s seeds=%s ==" % (a.split, seeds))
+    print("== multitask/%s seeds=%s split_seed=%d ==" % (a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1"):
         if out[k]:
             print("   %-14s %.4f ± %.4f" % (k, out[k]["mean"], out[k]["std"]))

@@ -17,8 +17,14 @@
 """
 import numpy as np
 
-# 「1 per specimen」的类：同一面板内多条标注必须合并
-MERGE_CLASSES = ("shell", "apical_portion", "aperture")
+# 「1 per specimen」的类：同一面板内多条标注必须合并。
+#
+# **只有这两个**。aperture 不在此列 —— 《标注手册》§4.6 明确写
+# 「实例数：0–2。Takemura et al. (1999) 的 Follicucullus 记录
+#  "Two apertures present on the lower part"，故允许 2 个」。
+# v3 曾把 aperture 也合并成 1 条，那是错的（10 个面板的 2 条被误并）。
+# ventral_wing / dorsal_wing 基数是 0–1，但实测每面板本来就恰好 1 条，无需合并。
+MERGE_CLASSES = ("shell", "apical_portion")
 
 # 类别 -> 任务层级。17 类混了五个层级，不能塞进同一个分割头。
 TASK_GROUP = {
@@ -125,12 +131,17 @@ def merge_multi_instance(images, anns, cat_name):
         log.append({"image_id": iid, "class": cname, "merged": len(group),
                     "area": int(m.sum())})
 
+    # 一次性建好「被合并掉的重复条」id 集合，避免在循环里全表扫描（O(N^2)）
+    drop_ids = set()
+    for (iid, cname), grp in by.items():
+        if cname in MERGE_CLASSES and len(grp) > 1:
+            drop_ids.update(g["id"] for g in grp[1:])
+
     out = []
     for a in anns:
         if a["id"] in merged:
             out.append(merged[a["id"]])
-        elif any(a["id"] == g["id"] for (iid, cname), grp in by.items()
-                 if cname in MERGE_CLASSES and len(grp) > 1 for g in grp[1:]):
+        elif a["id"] in drop_ids:
             continue                       # 被合并掉的重复条
         else:
             out.append(a)

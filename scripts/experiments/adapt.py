@@ -1,21 +1,24 @@
 # -*- coding: utf-8 -*-
-"""少样本域适应实验（v3）。
+"""少样本域适应实验（v4）。
 
 源域 xy2022 预训练 → 目标域 xiao2021 / xiao2017 评测。
 
-**样本数澄清**（评审提问）：
-  --shots 0,4,8,16,32 抽的是 **xiao2021（88 面板）**，不是 xiao2017（22 面板）。
-  xiao2021 按标本号切成 ft_pool / ft_eval 两半（各约 44 面板），
-  所以 32-shot 在 ft_pool 里放得下。xiao2017 只作最终 test，不参与微调。
+**样本数澄清**：`--shots 0,4,8,16,32` 抽的是 **xiao2021（88 面板）**，不是 xiao2017（22）。
+xiao2021 按**归一化标本号**切成 ft_pool / ft_eval 两半（各约 44 面板），
+32-shot 放得下。xiao2017 只作最终 test，不参与微调。
 
-v3 相对 v2 的修复（回应代码评审）:
-  1. **ft_pool / ft_eval 按标本号分组切分**（`rsdata.split_ids_specimen_disjoint`）。
-     v2 随机按面板切，会把同一标本的两张图分到两边（xiao2021 的 S2_M / S2_N
-     是同一标本 ST1-2_i026），微调看到一张、评估看到另一张 = 泄漏。
-  2. **letterbox 补零区 mask 掉**，不再进 loss / 指标。
-  3. 编解码 / 指标 / 数据集统一走 common.py。
+**v4 修复**（回应代码评审）:
+  1. **测试集选超参**：v3 用 `max(rows, key=lambda r: r["test"][0])` 在 test 上挑最优
+     (ft_lr, ft_epochs) —— 典型泄漏。现在按 **ft_eval** 选，再报告该配置的 test。
+  2. **shuffle 被 set() 抵消**：v3 先 shuffle(pool) 再 `set(pool)`，顺序被销毁，
+     `Subset(..., range(k))` 永远取排序最靠前的 k 张。现在直接 `set(pool[:k])`。
+  3. **逐类二值栈**：边界任务从 `multi[:, shell_boundary]` 直接取，不再经过单通道。
+  4. **sqrt 加权**：v3 硬编码 median（v2 已证明 median 最差）。
+  5. **BatchNorm 单样本**：k % bs == 1 时 drop_last=False 会让 BN 收到 1 个样本而崩。
+     现在把 bs 降到能整除 k 的值。
+  6. **letterbox 补零区 mask 掉**。
 
-**关于验证集泄漏**：源域模型训练是**固定 epoch、不做早停、不看 val**，
+**关于验证集泄漏**：源域模型训练是固定 epoch、不做早停、不看 val，
 所以不存在「用 xiao2021 选模再用它评估」的直接泄漏。
 但 `--epochs` 这个超参本身是在 xiao2021 上调出来的（间接泄漏），
 严格做法是把 xiao2021 再切出第三块做超参选择。这一点在报告里必须写明。
@@ -25,7 +28,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 
 import rsdata
 from common import SegDS, iou_dice, boundary_f1, REPO_ROOT
@@ -47,8 +50,9 @@ def evaluate(net, loader, n_cls, task):
                 g = y.numpy().astype(np.uint8)
                 for a_, b_, v_ in zip(p, g, vv):
                     if b_.sum() == 0: continue
-                    inter = np.logical_and(a_ > 0, b_ > 0).sum()
-                    dices.append(2.0 * inter / max(1, (a_ > 0).sum() + b_.sum()))
+                    pa = np.where(v_, a_, 0); ga = np.where(v_, b_, 0)
+                    inter = np.logical_and(pa > 0, ga > 0).sum()
+                    dices.append(2.0 * inter / max(1, (pa > 0).sum() + (ga > 0).sum()))
                     f1s.append(boundary_f1(a_, b_, 1, valid=v_)[0])
             else:
                 p = o.float().argmax(1).cpu().numpy(); g = y.numpy()
@@ -82,15 +86,17 @@ def main():
     torch.manual_seed(a.seed); np.random.seed(a.seed); random.seed(a.seed)
 
     coco = rsdata.load_coco(); names = rsdata.class_names(coco)
-    imgs, labs, masks, ids = rsdata.prepare(a.size)
+    imgs, multi, masks, ids = rsdata.prepare(a.size)
     sp = rsdata.split_ids(coco, "literature")
     if a.task == "boundary":
-        bidx = names.index("shell_boundary") + 1
-        labs = (labs == bidx).astype(np.uint8); n_cls = 2
+        labs = multi[:, names.index("shell_boundary")].astype(np.uint8)
+        n_cls = 2
     else:
-        n_cls = len(names) + 1
+        # 域适应沿用 core 6 类（像素级互斥），与 run.py 的 seg 口径一致
+        from run import seg_label_map
+        labs = np.stack([seg_label_map(multi[i], names, False)[0] for i in range(len(ids))])
+        n_cls = 7
 
-    # 目标域 xiao2021（88 面板）按**标本号**切成 ft_pool / ft_eval
     ft_pool, ft_eval = rsdata.split_ids_specimen_disjoint(coco, sp["val"], seed=a.seed)
     print("[adapt/%s] source(xy2022)=%d  ft_pool=%d  ft_eval=%d  test(xiao2017)=%d" % (
         a.task, len(sp["train"]), len(ft_pool), len(ft_eval), len(sp["test"])))
@@ -101,21 +107,27 @@ def main():
     d_te = DataLoader(SegDS(imgs, labs, masks, ids, set(sp["test"])), batch_size=a.bs,
                       num_workers=4, persistent_workers=True)
 
-    hist = np.bincount(labs[[i for i, v in enumerate(ids) if v in set(sp["train"])]].ravel(),
-                       minlength=n_cls).astype(np.float64)
-    freq = hist / max(1, hist.sum()); med = np.median(freq[freq > 0])
-    w = np.clip(np.where(freq > 0, med / np.maximum(freq, 1e-9), 0.0), 0.05, 10.0)
-    w[0] = 0.05; w = w / w.sum() * n_cls
-    cw = torch.tensor(w, dtype=torch.float32, device=DEV)
+    tr_idx = [i for i, v in enumerate(ids) if v in set(sp["train"])]
+    hist = np.bincount(labs[tr_idx][masks[tr_idx]].ravel(), minlength=n_cls).astype(np.float64)
+    freq = hist / max(1, hist.sum())
+    w = np.where(freq > 0, 1.0 / np.sqrt(np.maximum(freq, 1e-9)), 0.0)
+    w = w / max(1e-9, w[freq > 0].mean())
+    w = np.clip(w, 0.05, 10.0); w[0] = 0.05
+    cw = torch.tensor(w / w.sum() * n_cls, dtype=torch.float32, device=DEV)
 
     def new_net():
         return UNet(n_cls, base=a.base).to(DEV)
 
-    def fit(net, ds, epochs, lr, drop_last=True):
+    def fit(net, ds, epochs, lr):
+        # BatchNorm 收到 1 个样本会崩：把 bs 降到能整除 len(ds) 的值
+        n = len(ds)
+        bs = a.bs
+        while bs > 1 and n % bs == 1:
+            bs -= 1
         opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
         sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
-        dl = DataLoader(ds, batch_size=a.bs, shuffle=True, num_workers=4,
-                        drop_last=drop_last, persistent_workers=True)
+        dl = DataLoader(ds, batch_size=bs, shuffle=True, num_workers=4,
+                        drop_last=(n >= bs), persistent_workers=True)
         for _ in range(epochs):
             net.train()
             for x, y, v in dl:
@@ -124,8 +136,7 @@ def main():
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
                     o = net(x)
                     t = torch.where(v, y, torch.full_like(y, -1))
-                    loss = F.cross_entropy(o, t, weight=cw if a.task == "seg" else None,
-                                           ignore_index=-1)
+                    loss = F.cross_entropy(o, t, weight=cw, ignore_index=-1)
                 loss.backward(); opt.step()
             sch.step()
         return net
@@ -135,6 +146,7 @@ def main():
            "ft_eval": "xiao2021(另一半)", "test": "xiao2017",
            "ft_pool_ids": ft_pool, "ft_eval_ids": ft_eval,
            "shots_are_on": "xiao2021 (88 panels), NOT xiao2017 (22 panels)",
+           "selection_metric": "ft_eval (NOT test)",
            "zero_shot": {}, "grid": []}
 
     net = new_net(); t0 = time.time()
@@ -157,9 +169,9 @@ def main():
                 net.load_state_dict(base_state)
                 pool = ft_pool[:]
                 random.Random(a.seed * 1000 + k).shuffle(pool)
-                sub = Subset(SegDS(imgs, labs, masks, ids, set(pool), augment=True),
-                             list(range(min(k, len(pool)))))
-                fit(net, sub, ep, lr, drop_last=False)
+                # 直接取前 k 个（pool 已 shuffle），不要 set() —— set 会销毁顺序
+                sub = SegDS(imgs, labs, masks, ids, set(pool[:k]), augment=True)
+                fit(net, sub, ep, lr)
                 fe = evaluate(net, d_fe, n_cls, a.task)
                 te = evaluate(net, d_te, n_cls, a.task)
                 res["grid"].append({"k": k, "ft_lr": lr, "ft_epochs": ep,
@@ -167,15 +179,16 @@ def main():
                 print("  k=%2d lr=%.0e ep=%2d: ft_eval=%.4f  test=%.4f" % (
                     k, lr, ep, fe[0], te[0]), flush=True)
 
+    # **按 ft_eval 选最优**，再报告该配置的 test —— 不能拿 test 选超参
     res["best_per_k"] = {}
     for k in sorted({r["k"] for r in res["grid"]}):
         rows = [r for r in res["grid"] if r["k"] == k]
-        res["best_per_k"][str(k)] = max(rows, key=lambda r: r["test"][0])
+        res["best_per_k"][str(k)] = max(rows, key=lambda r: r["ft_eval"][0])
     json.dump(res, io.open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("  zero-shot test=%.4f" % res["zero_shot"]["test"][0])
     for k, b in sorted(res["best_per_k"].items(), key=lambda x: int(x[0])):
-        print("  best k=%-3s (lr=%.0e ep=%d) test=%.4f" % (
-            k, b["ft_lr"], b["ft_epochs"], b["test"][0]))
+        print("  best k=%-3s (lr=%.0e ep=%d) ft_eval=%.4f test=%.4f" % (
+            k, b["ft_lr"], b["ft_epochs"], b["ft_eval"][0], b["test"][0]))
     print("  -> %s" % a.out, flush=True)
 
 

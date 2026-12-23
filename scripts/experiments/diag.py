@@ -2,6 +2,10 @@
 """平凡解对照 + 线宽诊断：给所有绝对数字一个参照系。
 
     python diag.py --out results/diag.json
+
+**v4 修复**：v3 解包了 masks 却完全没用，补零区（32.8% 像素）仍在拉偏
+class_pixel_pct 和 trivial_majority_class_IoU；而且只跑 literature/indomain，
+漏了 specimen。现在三个划分都跑，且所有统计都按 masks 过滤补零区。
 """
 import os, io, json, argparse
 import numpy as np
@@ -16,40 +20,42 @@ def main():
 
     coco = rsdata.load_coco()
     names = rsdata.class_names(coco)
-    imgs, labs, masks, ids = rsdata.prepare(a.size)
+    imgs, multi, masks, ids = rsdata.prepare(a.size)
     idpos = {v: i for i, v in enumerate(ids)}
     out = {"size": a.size, "class_names": names, "splits": {}}
 
-    for mode in ("literature", "indomain"):
-        sp = rsdata.split_ids(coco, mode)
+    for mode in ("literature", "plateheldout", "specimen"):
+        if mode == "specimen":
+            sp = rsdata.specimen_groups(coco, seed=20261223)
+        else:
+            sp = rsdata.split_ids(coco, mode, seed=20261223)
         d = {}
         for nm in ("train", "val", "test"):
             pos = [idpos[v] for v in sp[nm]]
-            sub = labs[pos]
-            hist = np.bincount(sub.ravel(), minlength=len(names) + 1)
-            total = hist.sum()
+            sub = multi[pos]                 # [n, C, s, s] bool
+            msk = masks[pos]                 # [n, s, s] bool
+            # 逐类像素数：只统计有效区
+            px = np.array([int((sub[:, c] & msk).sum()) for c in range(len(names))])
+            total = int(msk.sum())
             d[nm] = {
                 "panels": len(pos),
-                "pixels": int(total),
-                "class_pixel_pct": {names[c - 1]: round(100.0 * hist[c] / total, 4)
-                                    for c in range(1, len(names) + 1)},
-                "class_px_per_panel": {names[c - 1]: round(float(hist[c]) / max(1, len(pos)), 2)
-                                       for c in range(1, len(names) + 1)},
+                "valid_pixels": total,
+                "class_pixel_pct": {names[c]: round(100.0 * px[c] / max(1, total), 4)
+                                    for c in range(len(names))},
+                "class_px_per_panel": {names[c]: round(float(px[c]) / max(1, len(pos)), 2)
+                                       for c in range(len(names))},
                 "trivial_all_background_mIoU": 0.0,
-                "trivial_majority_class_IoU": round(float(hist[1:].max() / total), 4),
+                "trivial_majority_class_IoU": round(float(px.max() / max(1, total)), 4),
             }
         out["splits"][mode] = d
 
-    # 线宽诊断：shell_boundary 的逐面板像素数与面板面积（按来源）
-    bidx = names.index("shell_boundary") + 1
+    # 线宽诊断：shell_boundary 的逐面板像素数（按来源，只算有效区）
+    bidx = names.index("shell_boundary")
     lw = {}
     for src in ("xiao2017", "xiao2021", "xy2022"):
-        pos = [i for i, v in enumerate(ids) if coco["images"][v - 1]["source"] == src] \
-            if False else [i for i, im in enumerate(coco["images"]) if im["source"] == src]
-        pos = [idpos[coco["images"][i]["id"]] for i in pos]
-        sub = labs[pos]
-        bpx = (sub == bidx).sum(axis=(1, 2))
-        area = (sub > 0).sum(axis=(1, 2))
+        pos = [idpos[im["id"]] for im in coco["images"] if im["source"] == src]
+        bpx = np.array([int((multi[i, bidx] & masks[i]).sum()) for i in pos])
+        area = np.array([int((multi[i].any(0) & masks[i]).sum()) for i in pos])
         lw[src] = {
             "panels": len(pos),
             "boundary_px_per_panel_mean": round(float(bpx.mean()), 2),

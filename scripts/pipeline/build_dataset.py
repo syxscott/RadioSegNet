@@ -451,9 +451,12 @@ def main():
             "classes": list(AN.MERGE_CLASSES),
             "groups_merged": len(merge_log),
             "detail": merge_log,
-            "reason": "《标注手册》要求 shell/apical_portion/aperture 每标本 1 条；"
+            "reason": "《标注手册》要求 shell/apical_portion 每标本 1 条；"
                       "实测 xiao2021 有 13 个面板 shell 是 2-4 条、1 个面板 apical_portion 2 条，"
-                      "xy2022 有 10 个面板 aperture 2 条。已按掩膜并集合并为 1 条。",
+                      "已按掩膜并集合并为 1 条。"
+                      "**aperture 不合并** —— 手册 §4.6 规定其实例数为 0-2"
+                      "（Takemura 1999 记录 Follicucullus 有两个开口），"
+                      "xy2022 那 10 个面板的 2 条 aperture 是合法的，保留。",
         },
         "recomputed_shell_boundary": {
             "rule": "shell & ~erode(shell, 3x3)，即 1 px 壳壁带，三个来源统一重算",

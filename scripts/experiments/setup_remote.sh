@@ -3,6 +3,10 @@
 set -eu
 cd "$(dirname "$0")"
 
+# results/ 和 logs/ 都在 .gitignore 里，干净仓库拉下来没有这两个目录，
+# 不先建会让后面的重定向直接报错退出。
+mkdir -p results logs
+
 echo "=== 1. 依赖检查（只需 torch / numpy / cv2 / PIL）==="
 python3 - <<'PY'
 import sys
@@ -30,12 +34,17 @@ for t in seg boundary attr; do
     && echo "  OK $t" || { echo "  FAIL $t"; tail -20 "logs/smoke_${t}.log"; }
 done
 
-echo "=== 4. 域适应冒烟 ==="
+echo "=== 4. 多头冒烟 ==="
+python3 run_mt.py --split plateheldout --seeds 0 --epochs 1 --size 64 --bs 8 \
+  --out results/smoke_mt.json > logs/smoke_mt.log 2>&1 \
+  && echo "  OK multitask" || { echo "  FAIL multitask"; tail -20 logs/smoke_mt.log; }
+
+echo "=== 5. 域适应冒烟 ==="
 python3 adapt.py --task seg --shots 0,4 --ft-lr 2e-4 --ft-epochs 2 \
   --epochs 2 --size 64 --out results/smoke_adapt.json > logs/smoke_adapt.log 2>&1 \
   && echo "  OK adapt" || { echo "  FAIL adapt"; tail -20 logs/smoke_adapt.log; }
 
-echo "=== 5. 汇总冒烟 ==="
+echo "=== 6. 汇总冒烟 ==="
 python3 summarize.py --dir results --out results/smoke_report.md > /dev/null 2>&1 \
   && echo "  OK summarize" || echo "  FAIL summarize"
 

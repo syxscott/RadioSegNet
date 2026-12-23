@@ -117,7 +117,11 @@ def iou_table(pred, gt, n_cls, valid=None):
     for c in range(n_cls):
         pm = p == c; gm = g == c
         i = np.logical_and(pm, gm).sum(); u = np.logical_or(pm, gm).sum()
-        inter[c] = i; union[c] = u; dice_d[c] = 2.0 * i / max(1, pm.sum() + gm.sum())
+        inter[c] = i; union[c] = u
+        # GT 与预测都没有该类时，Dice 必须记 nan 而不是 0 ——
+        # 否则某类只在 10% 的图里出现时，即使 100% 预测正确，报告 Dice 上限也只有 0.10。
+        denom = pm.sum() + gm.sum()
+        dice_d[c] = (2.0 * i / denom) if denom > 0 else np.nan
     iou = np.where(union > 0, inter / np.maximum(union, 1), np.nan)
     present = np.array([np.any(gt == c) for c in range(n_cls)])
     return iou, dice_d, present
@@ -145,9 +149,12 @@ def boundary_f1(pred_bin, gt_bin, tol=1, valid=None):
     valid 为 False 的像素（letterbox 补零区）不参与，否则黑边会造出伪边缘。
     """
     import cv2
+    # 显式转 uint8：调用方可能传 bool，np.where(..., 0) 会升成 int64，cv2.dilate 会报错
+    pred_bin = np.asarray(pred_bin).astype(np.uint8)
+    gt_bin = np.asarray(gt_bin).astype(np.uint8)
     if valid is not None:
-        pred_bin = np.where(valid, pred_bin, 0)
-        gt_bin = np.where(valid, gt_bin, 0)
+        pred_bin = np.where(valid, pred_bin, 0).astype(np.uint8)
+        gt_bin = np.where(valid, gt_bin, 0).astype(np.uint8)
     k = np.ones((2 * tol + 1, 2 * tol + 1), np.uint8)
     gd = cv2.dilate(gt_bin, k); pd = cv2.dilate(pred_bin, k)
     tp = np.logical_and(pred_bin > 0, gd > 0).sum()
@@ -208,10 +215,16 @@ class AttrDS:
         x = torch.from_numpy(self.imgs[i]).float().unsqueeze(0) / 255.0
         v = torch.from_numpy(self.masks[i]).bool()
         if self.augment:
-            if random.random() < 0.5: x = torch.flip(x, [2])
-            if random.random() < 0.5: x = torch.flip(x, [1])
+            # 翻转必须同步作用到 valid 掩膜，否则补零区位置与图像对不上
+            if random.random() < 0.5:
+                x = torch.flip(x, [2]); v = torch.flip(v, [1])
+            if random.random() < 0.5:
+                x = torch.flip(x, [1]); v = torch.flip(v, [0])
             b = 0.8 + 0.4 * random.random(); c = 0.8 + 0.4 * random.random()
             x = torch.clamp((x - 0.5) * c + 0.5 + (b - 1.0) * 0.3, 0, 1)
-        y = {t: torch.tensor(self.tasks[t]["map"].get(r[t], -1), dtype=torch.long)
+        # 词表的键是 str（run.py 用 str(r[t]) 建的），而 r[t] 可能是 Python bool，
+        # 直接 .get(True) 恒返回 -1 —— 必须 str() 一下。
+        y = {t: torch.tensor(self.tasks[t]["map"].get(str(r[t]), -1)
+                             if r[t] is not None else -1, dtype=torch.long)
              for t in self.tasks}
         return x, y, v

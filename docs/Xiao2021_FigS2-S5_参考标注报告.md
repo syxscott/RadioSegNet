@@ -305,7 +305,7 @@ scripts/
 └── run_all_audit.py                      # 批量实跑 scripts/audit/ 下全部脚本
 ```
 
-> **最终交付数据集见根目录 `dataset/`**：三批文献合并后的 COCO（711 面板 / 9 940 标注 / 17 类，
+> **最终交付数据集见根目录 `dataset/`**：三批文献合并后的 COCO（711 面板 / 9 950 标注 / 17 类，
 > `images[]` 带 15 个元数据字段）+ 711 张 8-bit 灰度面板图 + 逐图元数据平表 `metadata.csv`
 > + 去版本号的标签集 + 按文献隔离的划分，详见 `dataset/README.md`。
 > 本批 88 个面板的 `specimen_id` 来自 `data/interim/xiao2021_specimens.json`（图版说明逐字解析）。
