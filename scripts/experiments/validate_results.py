@@ -122,7 +122,9 @@ def main():
                   "%s runs seed 序列不符" % name)
 
         task = exp["task"]
-        if task == "seg":
+        if "kind" in exp:
+            pass  # adapt 只有 zero_shot_* / best_per_k，不走普通顶层指标检查
+        elif task == "seg":
             for k in ("val_mIoU", "test_mIoU"):
                 check_metric(d, k, name, len(exp["seeds"]))
         elif task == "boundary":
@@ -231,7 +233,7 @@ def main():
                 report = f.read()
             for marker in ("# RadioSegNet 基线实验结果", "## 1. 主结果",
                            "| 作业 | 划分 | 主指标 val | 主指标 test |",
-                           "## 4. 边界检测", "## 5. 图像属性", "## 6. 域适应",
+                           "## 4. 边界检测", "## 5. 图像级属性", "## 6. 域适应",
                            "dataset_sha: `%s`" % sha):
                 check(marker in report, "report.md 缺标记: " + marker)
             for name in EXPECTED:

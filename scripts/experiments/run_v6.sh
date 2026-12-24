@@ -12,6 +12,8 @@
 #   adapt   : 40 epoch / BS16 / 2 seeds
 # 输出目录版本化为 results_v6/，避免与旧 v5 结果混用。
 set -u
+# 高并发 DataLoader 会打开大量共享内存 fd；容器默认 1024 会触发 worker 被杀。
+ulimit -n 65535 2>/dev/null || true
 cd "$(dirname "$0")"
 
 SIZE="${SIZE:-256}"

@@ -19,6 +19,7 @@ OUT = os.path.join(REPO, "docs", "代码结构.md")
 SELF = os.path.abspath(OUT)
 
 SKIP_DIRS = {".git", "__pycache__", "dataset", "data", "backups", "assets",
+             "results", "logs", "results_v6", "logs_v6",
              "legacy", ".minimax", ".idea", ".vscode", "node_modules",
              # v6：ruff 的缓存目录（无后缀二进制 + CACHEDIR.TAG），
              # 旧版没排除，重跑会把乱码嵌进 docs/代码结构.md
