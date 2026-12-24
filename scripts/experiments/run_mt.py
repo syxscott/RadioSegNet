@@ -27,12 +27,11 @@
 import os, io, json, time, argparse, random
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 import rsdata
-from common import boundary_f1, IoUAccumulator, class_weights, mean_std, REPO_ROOT
+from common import boundary_f1, IoUAccumulator, class_weights, mean_std
 from rsmodel import MultiHeadUNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -108,6 +107,9 @@ def main():
     ap.add_argument("--no-dedup", action="store_true",
                     help="literature 划分下保留与 val/test 重复标本的面板（默认剔除）")
     a = ap.parse_args()
+    # v6：MultiHeadUNet 与 UNet 同样要求 H/W 能被 16 整除
+    if a.size % 16:
+        raise SystemExit("--size 必须是 16 的倍数（U-Net 4 次下采样/上采样对齐），当前 %d" % a.size)
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     if os.path.exists(a.out) and not a.force:
         print("skip %s (exists; --force to rerun)" % a.out, flush=True)

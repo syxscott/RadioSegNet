@@ -10,7 +10,7 @@
   * `MultiHeadUNet` 前向（v3 没测，导致拆头脚本带病上线）
   * 补零区占比（v3 没测，导致 32.8% 黑边进了 loss）
 """
-import os, sys, json
+import sys
 import numpy as np
 
 import rsdata
@@ -26,8 +26,10 @@ coco = rsdata.load_coco()
 names = rsdata.class_names(coco)
 print("  panels=%d anns=%d classes=%d" % (len(coco["images"]), len(coco["annotations"]), len(names)))
 ck(len(coco["images"]) == 711, "面板数 != 711")
-# 9950 = 合并 shell/apical_portion 的 24 条 + 边界从 3141 条重算成 710 条 + aperture 保留 154 条
-ck(len(coco["annotations"]) == 9950, "标注数 != 9950（规范化后应为 9950）")
+# 9975 = v5 的 9950 + 25 条翼。v6 修 touch_state 后，xy2022 的 211 个误标 partial
+# 面板恢复 complete，orient_ok=True，其翼标注不再被 build_dataset 剔除
+# （dorsal_wing 86->99、ventral_wing 62->74）。
+ck(len(coco["annotations"]) == 9975, "标注数 != 9975（v6 重建后应为 9975）")
 
 imgs, multi, masks, ids = rsdata.prepare(64, force=True)
 print("  imgs", imgs.shape, "multi", multi.shape, "masks", masks.shape)

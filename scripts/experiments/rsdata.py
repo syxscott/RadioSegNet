@@ -76,6 +76,14 @@ def class_names(coco):
     return [c["name"] for c in coco["categories"]]
 
 
+def dataset_sha():
+    """dataset/annotations.json 的短哈希（写进结果 JSON，便于发现"结果与数据不同代"）。"""
+    import hashlib
+    p = os.path.join(DATASET, "annotations.json")
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
 def norm_specimen(s):
     """标本号归一化：去空白 + 大写。与 verify_dataset_metadata.py 同口径。"""
     return re.sub(r"\s+", "", str(s)).upper()
@@ -277,7 +285,13 @@ def attributes(coco):
     """逐面板属性表。**按 id 排序**，与 prepare() 的下标严格对齐。"""
     rows = []
     for im in sorted(coco["images"], key=lambda x: x["id"]):
-        at = im.get("attributes") or {}
+        at = dict(im.get("attributes") or {})
+        # v6 防御：orientation_known=false 的面板，其翼侧别未经 a-rod 验证
+        # （dataset.info.wing_side_caveat / info.issues 的 usable_for_training=false）。
+        # 数据集重建后这些面板的 dorsal_side 已是 null；这里再挡一层，防止旧数据集
+        # 或外部数据把未验证标签混进训练/统计。
+        if at.get("orientation_known") is False:
+            at["dorsal_side"] = None
         rows.append({
             "id": im["id"], "source": im["source"],
             "view": at.get("view"), "illumination": at.get("illumination"),

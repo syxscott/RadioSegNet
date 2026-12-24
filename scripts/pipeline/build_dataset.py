@@ -147,10 +147,17 @@ def dup_key(sid):
 
 
 def x2021_taxon_name(raw):
-    """xiao2021 的 taxon 字段把标本号（与 holotype/paratype）拼在了学名后面，这里剥掉。"""
+    """xiao2021 的 taxon 字段把标本号（与 holotype/paratype）拼在了学名后面，这里剥掉。
+
+    **v6 修复**：旧实现先剥 "holotype/paratype + 标本号"，再用 `
+    re.sub(r"\s+\S+$", "")` 剥末尾词 —— 对 "… sp. nov. holotype ST1-2_i011"
+    会先得到 "… sp. nov."，再被第二步剥成 "… sp."，16 个面板的学名被截坏
+    （"Longtanella edamame sp." vs "… sp. nov." 并存）。现在第二步只剥**标本号**
+    （含 - 或 _ 且以数字结尾的 token），"sp. nov." / "sp. 3" 这类学名单词保留。
+    """
     s = str(raw).strip()
     s = re.sub(r"\s+(?:holotype|paratype)\s+\S+$", "", s)
-    s = re.sub(r"\s+\S+$", "", s)
+    s = re.sub(r"\s+[\w.]*(?:[-_][\w.]*)\d[\w.]*$", "", s)
     return s.strip()
 
 
@@ -296,6 +303,13 @@ def main():
             newim["file_name"] = fname
             newim["source"] = batch
             newim.update(resolve_meta(batch, im))
+            # 手册 AT11：orientation_known=false 时 dorsal_side 置 null。
+            # 这些面板的翼侧别未经 a-rod 验证（info.issues 中 39 条
+            # usable_for_training=false），翼标注已按 §2.3 剔除，但旧版把
+            # dorsal_side 属性原样留着 —— attr 实验因此把它当标签训练/统计
+            # （v6 修复：与已剔除的翼标注保持同一口径）。
+            if at.get("orientation_known") is False:
+                newim["attributes"] = dict(at, dorsal_side=None)
             newim["image_id"] = new_id
             merged_images.append(newim)
             n_img += 1

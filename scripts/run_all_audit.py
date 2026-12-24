@@ -18,9 +18,16 @@ for f in sorted(os.listdir(AUD)):
     if not f.endswith(".py"):
         continue
     p = os.path.join(AUD, f)
-    r = subprocess.run([sys.executable, p], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=600,
-                       cwd=ROOT, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    try:
+        r = subprocess.run([sys.executable, p], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600,
+                           cwd=ROOT, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    except subprocess.TimeoutExpired:
+        # v6：旧版不捕获，一个脚本超时（全量扫描在慢盘上可能 >600s）会抛
+        # traceback 中止整批，后续审计不再执行，也打印不出成功/失败汇总。
+        fail += 1
+        print("  [FAIL] %-26s timeout after 600s" % f)
+        continue
     last = [l for l in (r.stdout or "").strip().split("\n") if l.strip()][-1:] or [""]
     if r.returncode == 0:
         ok += 1

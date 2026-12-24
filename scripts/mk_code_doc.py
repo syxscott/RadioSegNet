@@ -12,14 +12,17 @@
   * `scripts/legacy/` —— 343 个 D:\\tmp 历史过程脚本，不属于交付代码
   * `.git/` `__pycache__/` `*.pyc` `.minimax/`
 """
-import io, os, re, sys
+import io, os, re
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(REPO, "docs", "代码结构.md")
 SELF = os.path.abspath(OUT)
 
 SKIP_DIRS = {".git", "__pycache__", "dataset", "data", "backups", "assets",
-             "legacy", ".minimax", ".idea", ".vscode", "node_modules"}
+             "legacy", ".minimax", ".idea", ".vscode", "node_modules",
+             # v6：ruff 的缓存目录（无后缀二进制 + CACHEDIR.TAG），
+             # 旧版没排除，重跑会把乱码嵌进 docs/代码结构.md
+             ".ruff_cache", ".pytest_cache", ".mypy_cache"}
 SKIP_EXT = {".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip",
             ".npz", ".npy", ".pt", ".pth", ".xlsx", ".xls", ".docx", ".ttf"}
 TEXT_EXT = {".py", ".sh", ".md", ".txt", ".json", ".yaml", ".yml", ".csv",

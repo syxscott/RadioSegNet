@@ -22,18 +22,17 @@ spine/aperture）+ 可选 ignore_region。这 6 类经审计是**像素级互斥
 import os, io, json, time, argparse, random
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
 from common import (SegDS, AttrDS, boundary_f1, IoUAccumulator,
-                    macro_f1, class_weights, mean_std, REPO_ROOT)
+                    macro_f1, class_weights, mean_std)
 from rsmodel import UNet, AttrNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
-from common import CORE_CLASSES, seg_label_map
+from common import seg_label_map
 
 
 def train_seg(a, seed):
@@ -109,8 +108,14 @@ def train_seg(a, seed):
         if ep % 10 == 0 or ep == 1 or ep == a.epochs:
             print("  ep%3d loss=%.4f val_mIoU=%.4f (%.1fs)" % (
                 ep, tot / max(1, nb), m, time.time() - t0), flush=True)
+    # v6：epochs=0 或所有 epoch 指标都是 nan 时不会写 checkpoint；旧版无条件
+    # torch.load 会 FileNotFoundError，或读到上一次运行残留的旧权重（静默错评）
+    if not os.path.exists(a.ckpt):
+        raise RuntimeError("未生成 checkpoint %s（epochs=%d, best=%s）——"
+                           "检查 --epochs 或验证指标是否全为 nan" % (a.ckpt, a.epochs, best))
     ck = torch.load(a.ckpt, map_location=DEV); net.load_state_dict(ck["model"])
     res = {"task": "seg", "split": a.split, "seed": seed, "split_seed": a.split_seed,
+           "dataset_sha": rsdata.dataset_sha(),
            "class_weight": a.class_weight, "ignore_stuff": bool(a.ignore_stuff),
            "classes": classes, "best_val_mIoU": best, "epochs": a.epochs,
            "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed,
@@ -192,8 +197,11 @@ def train_boundary(a, seed):
         if ep % 10 == 0 or ep == 1 or ep == a.epochs:
             print("  ep%3d loss=%.4f val_Dice=%.4f bF1(tol1)=%.4f bF1(tol2)=%.4f (%.1fs)" % (
                 ep, tot / max(1, nb), d, f, f2, time.time() - t0), flush=True)
+    if not os.path.exists(a.ckpt):
+        raise RuntimeError("未生成 checkpoint %s（epochs=%d, best=%s）" % (a.ckpt, a.epochs, best))
     ck = torch.load(a.ckpt, map_location=DEV); net.load_state_dict(ck["model"])
     res = {"task": "boundary", "split": a.split, "seed": seed, "split_seed": a.split_seed,
+           "dataset_sha": rsdata.dataset_sha(),
            "best_val_bF1_tol1": best, "epochs": a.epochs, "primary_metric": "boundary_F1_tol1",
            "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed,
                                                 dedup=not a.no_dedup),
@@ -317,6 +325,8 @@ def train_attr(a, seed):
         if ep % 10 == 0 or ep == 1 or ep == a.epochs:
             print("  ep%3d loss=%.4f val_macroF1=%.4f (%.1fs)" % (
                 ep, tot / max(1, nb), m, time.time() - t0), flush=True)
+    if not os.path.exists(a.ckpt):
+        raise RuntimeError("未生成 checkpoint %s（epochs=%d, best=%s）" % (a.ckpt, a.epochs, best))
     ck = torch.load(a.ckpt, map_location=DEV); net.load_state_dict(ck["model"])
     val_r = evaluate(dlv); test_r = evaluate(dlt)
     # 另一类不可用属性：词表外 GT 取值被 AttrDS 映成 -1，评估到的 GT 类只剩 1 个。
@@ -336,6 +346,7 @@ def train_attr(a, seed):
         r["no_data"] = r.get("n", 0) == 0
         r["single_class_only"] = t in single_test
     res = {"task": "attr", "split": a.split, "seed": seed, "split_seed": a.split_seed,
+           "dataset_sha": rsdata.dataset_sha(),
            "best_val_macroF1": best, "epochs": a.epochs,
            "evaluable_attributes": ev, "degenerate": degen,
            "degenerate_attributes_val": sorted(degen_val_all),
@@ -373,14 +384,29 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--ckpt", default=None)
     a = ap.parse_args()
+    # v6：输入校验。U-Net 有 4 次 MaxPool + 4 次 ConvTranspose，H/W 必须能被 16
+    # 整除，否则 torch.cat 尺寸不匹配（--size 200 会直接崩）；BatchNorm 在
+    # batch=1 时抛 "Expected more than 1 value per channel"。
+    if a.size % 16:
+        raise SystemExit("--size 必须是 16 的倍数（U-Net 4 次下采样/上采样对齐），当前 %d" % a.size)
+    if a.bs < 2:
+        raise SystemExit("--bs 必须 >= 2（BatchNorm 在 batch=1 时会崩），当前 %d" % a.bs)
+    if a.epochs < 1:
+        raise SystemExit("--epochs 必须 >= 1（0 轮不会写 checkpoint，旧版会读到残留权重）")
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
 
     seeds = [int(s) for s in a.seeds.split(",") if s.strip() != ""]
     base_ckpt = a.ckpt or a.out.replace(".json", "")
+    # v6：--ckpt 指向不存在的目录时，第一个 epoch 的 torch.save 会 FileNotFoundError
+    os.makedirs(os.path.dirname(base_ckpt) or ".", exist_ok=True)
     runs = []
     for sd in seeds:
         torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
         a.ckpt = "%s_s%d.pt" % (base_ckpt, sd)      # 每次从 base 重新拼，不雪球
+        # v6：训练前删掉旧 checkpoint。否则"本次没保存（指标全 nan）+ 旧文件还在"
+        # 会静默加载上一次运行的权重做评估。
+        if os.path.exists(a.ckpt):
+            os.remove(a.ckpt)
         t0 = time.time()
         fn = {"seg": train_seg, "boundary": train_boundary, "attr": train_attr}[a.task]
         r = fn(a, sd)

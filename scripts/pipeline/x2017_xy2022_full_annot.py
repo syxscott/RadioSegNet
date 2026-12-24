@@ -253,7 +253,7 @@ def find_wings2(m, r_f=0.10, y_top=0.15, y_bot=0.88, min_a_f=0.004,
             continue
         cc = max(cnts, key=cv2.contourArea)
         (ccx, ccy), (w1, h1), ang = cv2.minAreaRect(cc)
-        Lg, Wd = max(w1, h1), max(min(w1, h1), 1.0)
+        Lg = max(w1, h1)
         if Lg < min_l_f * max(H, W):
             continue
         out = np.maximum(out, c)
@@ -914,6 +914,10 @@ def emit(coco, cat, imid, rn, rm, h, w, ann, split=True):
     """
     minpx = MIN_PX.get(rn, 60)
     if rm.sum() < minpx:
+        # 如实登记被阈值丢弃的像素（v6）：旧实现静默 return，
+        # 导致 full_stats.region_px 与实际导出的标注面积对不上
+        # （xy2022 有 9 个面板的 ignore_region 整类被丢掉，共约 3563 px）。
+        EMIT_DROPPED[(imid, rn)] = EMIT_DROPPED.get((imid, rn), 0) + int(rm.sum())
         return ann
     if not split:
         # schema 基数 "1 per specimen"：无论连通块数、是否有内洞，**只导出 1 条**标注。
@@ -940,6 +944,7 @@ def emit(coco, cat, imid, rn, rm, h, w, ann, split=True):
     for j in range(1, n + 1):
         comp = (l == j).astype(np.uint8)
         if comp.sum() < minpx:
+            EMIT_DROPPED[(imid, rn)] = EMIT_DROPPED.get((imid, rn), 0) + int(comp.sum())
             continue
         if X.has_holes(comp):
             coco["annotations"].append(dict(id=ann, image_id=imid, category_id=cat[rn],
@@ -980,6 +985,8 @@ def emit(coco, cat, imid, rn, rm, h, w, ann, split=True):
 
 # 折线类里因线长 < 2 px 被跳过的段数（用于报告如实登记）
 POLYLINE_SKIPPED = {}
+# 被 MIN_PX 阈值丢弃的像素数，键 (image_id, 类名)（v6：让统计与导出面积一致）
+EMIT_DROPPED = {}
 
 
 def emit_polyline(coco, cat, imid, rn, segs, h, w, ann, band_h=None):
@@ -1056,9 +1063,12 @@ def emit_spots(coco, cat, imid, rn, lst, h, w, ann):
         cv2.fillPoly(pm, [ipoly], 1)
         # 存**与栅格化完全一致**的整数多边形：否则 area 与 segmentation 解码结果
         # 对不上（审计发现 1003 条 pore/surface_hollow 的 area 与几何不一致）。
+        # bbox 必须是**栅格化后掩膜**的外接框，不是圆的理论外接框（浮点、比实际大 1-2 px）。
+        # 旧实现写 [x-d/2, y-d/2, d, d]，全库 332/586 条 pore/surface_hollow 的 bbox
+        # 与 segmentation 解码结果不符（v6 修复，与 xiao2021 的 cv2.boundingRect 口径一致）。
         coco["annotations"].append(dict(id=ann, image_id=imid, category_id=cat[rn],
                                         segmentation=[[int(v) for v in ipoly.reshape(-1)]],
-                                        area=float(pm.sum()), bbox=[x - d / 2, y - d / 2, d, d],
+                                        area=float(pm.sum()), bbox=list(cv2.boundingRect(pm)),
                                         iscrowd=0, source="auto-full"))
         ann += 1
     return ann
@@ -1069,7 +1079,13 @@ def touch_state(m, plate_border):
     """完整度判据（provisional）：
     1) 掩膜触到图版/图幅边缘 => 被裁切；
     2) 掩膜在自身 bbox 边上的像素数 > 2% 周长 => 有一条长直切边（破碎标本）。
-    完整球壳只在 4 个切点触边（几个像素），破碎标本会整条边触边。
+
+    **v6 修复**：判据本身不变，改的是**调用方**——旧版 xy2022 传的是已经裁到 bbox
+    的掩膜（`m[y0:y1, x0:x1]`），裁切后掩膜必然贴住四边，只要 tl>0 判据就恒真，
+    211/601 个面板被误标 partial。现在传**整幅**掩膜：完整标本的四边只有切点附近
+    几个像素（tl≈0），真正的直切边（xiao2017 fig2_C 的 sides=[108,0,0,0]）仍会被
+    这条判据抓住。曾试过改成"单边占比 >= 50%"，会把 fig2_C 这种 108/400 px 的
+    真直切边误判成 complete，已回退。
     """
     H, W = m.shape
     tl = int(m[0, :].sum() + m[-1, :].sum() + m[:, 0].sum() + m[:, -1].sum())
@@ -1078,6 +1094,9 @@ def touch_state(m, plate_border):
 
 def run_dataset(name, source, panels, outdir, extra_info):
     os.makedirs(outdir, exist_ok=True)
+    # v6：EMIT_DROPPED 的键是 (imid, 类名)，而 imid 在每个批次内从 1 重新计数
+    # （xiao2017 的 1-22 与 xy2022 的 1-22 会撞键），必须每批清空。
+    EMIT_DROPPED.clear()
     coco = new_coco(source, extra_info)
     cat = {c["name"]: c["id"] for c in coco["categories"]}
     stats = {}
@@ -1141,7 +1160,11 @@ def run_dataset(name, source, panels, outdir, extra_info):
         #       （被裁切的标本弦拟合不可靠）。
         if res["morph"] == "albaillellaria":
             orient_ok = bool(res["known"]) and (state == "complete")
-            attrs.update(orientation_known=orient_ok, dorsal_side=res["dor"],
+            # 手册 AT11：orientation_known=false 时 dorsal_side 置 null
+            # （v6 修复：旧版即使 orient_ok=False 也写 L/R，attr 实验因此把
+            # 未经 a-rod 验证的侧别当标签训练/统计）
+            attrs.update(orientation_known=orient_ok,
+                         dorsal_side=(res["dor"] if orient_ok else None),
                          dorsal_bulge=(bool((res["cR"] if res["dor"] == "R" else res["cL"])
                                             > max(5.0, 0.030 * W)) if orient_ok else None),
                          wing_side_verified=orient_ok)
@@ -1202,6 +1225,13 @@ def run_dataset(name, source, panels, outdir, extra_info):
             ann = emit(coco, cat, imid, rn, rm, H, W, ann, split=not nosplit)
         ann = emit_spines(coco, cat, imid, res["masks"]["spine"], H, W, ann,
                           res.get("spine_axis"))
+        # v6：emit 之后才统计被 MIN_PX 丢弃的像素（旧版在 emit 之前取，永远为空；
+        # 且只记 >0 的类，避免把空掩膜记成 0）。写进 images[] 让 dataset 里也能看到
+        # full_stats.region_px 与实际导出面积的差异。
+        _drop = {k[1]: v for k, v in EMIT_DROPPED.items() if k[0] == imid and v > 0}
+        if _drop:
+            coco["images"][-1]["emit_dropped_px"] = _drop
+            rec["emit_dropped_px"] = _drop
         # 折线类（横带 / 缢缩）：COCO 的 polygon 必须闭合且非共线（>=3 顶点），
         # 而手册 §5.1/§5.4 规定这两类是**折线**。COCO 表达不了开放折线 -> 落成
         # 沿脊线的窄带（emit_polyline）。旧实现写 [[x0,y,x1,y]]（2 顶点、共线、
@@ -1284,7 +1314,8 @@ def build_xy2022_panels():
             y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
             e = T[str(pl)].get(str(p["num"]), {})
             pb = (y0 <= 1 or x0 <= 1 or y1 >= g.shape[0] - 1 or x1 >= g.shape[1] - 1)
-            touch = touch_state(m[y0:y1, x0:x1], pb)
+            # 传**整幅**掩膜：裁到 bbox 后再判会恒真（v6 修复，见 touch_state）
+            touch = touch_state(m, pb)
             panels.append(dict(plate=f"plate{pl:02d}", panel=str(p["num"]),
                                gray=g[y0:y1, x0:x1], mask=m[y0:y1, x0:x1], touch=touch,
                                info=dict(area=int(m.sum())), taxon=e.get("taxon", ""),

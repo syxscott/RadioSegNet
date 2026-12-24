@@ -94,7 +94,7 @@ S4 S Longtanella laxiflexus sp. nov. ST1-1_i002
 S4 T Longtanella laxiflexus sp. nov. 13ST9-1_i004
 S4 U Longtanella laxiflexus sp. nov. holotype ST1-2_i011
 S4 V Longtanella sp. cf. Longtanella laxiflexus 13ST9-1_i007
-S4 W Longtanella sp. cf. Longtanella laxiflexus 13ST9-1_002
+S4 W Longtanella sp. cf. Longtanella laxiflexus 13ST9-1_i002
 S5 A Longtanella follicucullinoides sp. nov. ST1-2_i025
 S5 B Longtanella follicucullinoides sp. nov. ST1-2_i013
 S5 C Longtanella follicucullinoides sp. nov. ST1-2_i005
@@ -405,7 +405,6 @@ def extract(g):
 def process(plate, letter, g, m, px_um):
     H, W = m.shape
     area = float(m.sum())
-    R = {}
     wing_all = find_wings(m, H, W, area)
     spine = find_spines(m, H, W, area, wing_all)
     wing_all = (wing_all & (1 - spine)).astype(np.uint8)
@@ -727,7 +726,13 @@ if __name__ == "__main__":
                                                            pixel_size_um=PX.get(nm),
                                                            taxon=TAXON_GENUS,
                                                            orientation_known=res["known"],
-                                                           dorsal_side=res["dor"],
+                                                           dorsal_side=(res["dor"] if res["known"] else None),
+                                                           # v6：补 wing_side_verified 键（旧版缺，下游无法区分来源）。
+                                                           # 口径与 xy2022 完全一致：= orientation_known（两侧凸度可分）。
+                                                           # 注意本来源与 xy2022 都**没有**独立 a-rod 验证；手册 §2.3 的
+                                                           # "不得进入训练集或统计"只针对 orientation_known=false 的面板，
+                                                           # 那些面板的 dorsal_side 已在 build_dataset 置 null。
+                                                           wing_side_verified=bool(res["known"]),
                                                            dorsal_bulge=bool(res["cR" if res["dor"] == "R" else "cL"] > max(5.0, 0.030 * s["w"])),
                                                            specimen_state="complete",
                                                            preservation="good",
@@ -745,6 +750,7 @@ if __name__ == "__main__":
                 img_rec = coco["images"][-1]
                 img_rec["aperture_status"] = ap_status
                 img_rec["aperture_px"] = int(res["masks"]["aperture"].sum())
+                _ann0 = len(coco["annotations"])
                 for rn, rm in res["masks"].items():
                     if rm.sum() == 0: continue
                     # 含内洞的掩膜（壳体上的暗斑、shell_boundary 这种细带）无法用 COCO 多边形表达
@@ -768,6 +774,11 @@ if __name__ == "__main__":
                             area=float(filled.sum()), bbox=list(cv2.boundingRect(c)), iscrowd=0,
                             source="auto-full"))
                         ann += 1
+                # v6：spine 走上面的通用循环，漏填 position（手册 §4.5 必填属性）。
+                # 本来源没有顶-基轴（未做 landmarks 主轴判定），统一记 unknown。
+                for _a in coco["annotations"][_ann0:]:
+                    if _a["category_id"] == cat["spine"]:
+                        _a["attributes"] = {"position": "unknown"}
                 # 折线类（横带 / 缢缩）：COCO 的 polygon 必须闭合且非共线（>=3 顶点），
                 # 而手册 §5.1/§5.4 规定这两类是**折线**。COCO 表达不了开放折线 ->
                 # 落成沿脊线的窄带（emit_polyline）。旧实现写 [[x0,y,x1,y]]（2 顶点、

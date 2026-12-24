@@ -108,6 +108,11 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--force", action="store_true", help="结果已存在时也重跑")
     a = ap.parse_args()
+    # v6：与 run.py 同口径的输入校验（U-Net 要求 16 的倍数；BatchNorm 要求 bs>=2）
+    if a.size % 16:
+        raise SystemExit("--size 必须是 16 的倍数（U-Net 4 次下采样/上采样对齐），当前 %d" % a.size)
+    if a.bs < 2:
+        raise SystemExit("--bs 必须 >= 2（BatchNorm 在 batch=1 时会崩），当前 %d" % a.bs)
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     if os.path.exists(a.out) and not a.force:
         print("skip %s (exists; --force to rerun)" % a.out, flush=True)
@@ -162,8 +167,13 @@ def main():
         # **不要 drop_last** —— k=16/32 时 drop_last 会丢掉 25% 的少样本。
         n = len(ds)
         bs = min(a.bs, n)
-        while bs > 1 and n % bs == 1:
+        # v6：选**能整除 n** 的 bs。旧版只处理 n%bs==1，--shots 3 --bs 2 时
+        # 3%2==1 -> bs 降到 1，drop_last=False 的最后一批仍是 1 个样本，
+        # BatchNorm 直接崩。n 为质数时退到 bs=n（n>=2，BatchNorm 安全）。
+        while bs > 1 and n % bs != 0:
             bs -= 1
+        if bs < 2:
+            bs = n
         opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
         sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
         # 小样本（k <= 32）用 num_workers=0：反复拉起销毁 64 个工作进程既慢又易漏句柄
@@ -183,8 +193,9 @@ def main():
             sch.step()
         return net
 
-    ft_lrs = [float(x) for x in a.ft_lr.split(",")]
-    ft_eps = [int(x) for x in a.ft_epochs.split(",")]
+    # v6：容忍尾逗号/空项（旧版 "--shots 0,4," 会 ValueError 直接退出）
+    ft_lrs = [float(x) for x in a.ft_lr.split(",") if x.strip()]
+    ft_eps = [int(x) for x in a.ft_epochs.split(",") if x.strip()]
     runs = []
     for sd in seeds:
         torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
@@ -203,7 +214,7 @@ def main():
         shot_pool = ft_pool[:]
         random.Random(sd * 1000 + 7).shuffle(shot_pool)
         grid = []
-        for k in [int(x) for x in a.shots.split(",") if int(x) > 0]:
+        for k in [int(x) for x in a.shots.split(",") if x.strip() and int(x) > 0]:
             if k > len(ft_pool):
                 print("  skip k=%d > ft_pool=%d" % (k, len(ft_pool)), flush=True)
                 continue

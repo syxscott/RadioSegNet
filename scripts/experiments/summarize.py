@@ -55,11 +55,38 @@ def main():
                 BL = json.load(fh)
         except Exception:
             pass
+    # v6：基线必须与结果同口径（同一 split_seed / 同一 dedup），否则
+    # DEDUP=0 或改 --split-seed 时会静默用错基线（train 词表 601 vs 592）。
+    if BL is not None:
+        _seeds = {d.get("split_seed") for d in R.values() if d.get("split_seed") is not None}
+        _dedups = {d.get("dedup") for d in R.values() if "dedup" in d}
+        _bad = None
+        if _seeds and BL.get("split_seed") not in _seeds:
+            _bad = "split_seed 基线=%s 结果=%s" % (BL.get("split_seed"), sorted(_seeds))
+        elif _dedups and BL.get("dedup") not in _dedups:
+            _bad = "dedup 基线=%s 结果=%s" % (BL.get("dedup"), sorted(_dedups))
+        if _bad:
+            print("警告：多数类基线与结果口径不一致（%s），忽略基线列；"
+                  "请用同一 --split-seed/--no-dedup 重跑 attr_baseline.py" % _bad)
+            BL = None
 
     L = []
     A = L.append
     A("# RadioSegNet 基线实验结果（v5）\n")
-    A("数据：711 面板 / **9 950** 标注 / 17 类。")
+    # v6：结果 JSON 若没记 dataset_sha（v5 的 15 组都没有），而数据集已重建，
+    # 这张表就是"旧数据的结果 + 新数据的基线"混算，必须显式标注。
+    if not any("dataset_sha" in d for d in R.values()):
+        A("> ⚠️ **本目录的结果 JSON 未记录 dataset_sha，且 dataset/annotations.json 已在 v6 重建**"
+          "（711 面板 / 9975 标注，touch_state 修复后 209 个面板从误标 partial 恢复 complete）。"
+          "**下表数字基于 v5 数据集（9950 标注），与当前数据不再对应，需在 GPU 上重跑后更新。**\n")
+    # 标注数从当前 dataset 动态读（v6 重建后是 9975，硬编码 9950 会与 stale 注记自相矛盾）
+    try:
+        import rsdata as _rs
+        _coco = _rs.load_coco()
+        _n_img, _n_ann = len(_coco["images"]), len(_coco["annotations"])
+    except Exception:
+        _n_img, _n_ann = 711, 0
+    A("数据：%d 面板 / **%s** 标注 / 17 类。" % (_n_img, format(_n_ann, ",").replace(",", " ")))
     A("图像 letterbox 到 256×256（不拉伸），**补零区已从 loss 与指标中 mask 掉**。")
     A("多种子结果给 **mean ± std**；划分种子固定 `%s`。\n" %
       next((str(d.get("split_seed")) for d in R.values() if d.get("split_seed")), "20261223"))

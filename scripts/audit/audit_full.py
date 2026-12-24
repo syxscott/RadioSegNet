@@ -114,8 +114,13 @@ def audit(tag, d):
             if vw != "lateral":
                 I.append(f"B_lm_gate:view={vw}")
         else:
-            if img["morphotype"] == "conical":
-                I.append("B_lm_missing:conical_no_landmarks")
+            # v6：旧版判据是 morphotype == "conical"，但 MT_ENUM 与实际数据里
+            # 只有 albaillellaria / spumellaria / polycystinea / latentifistularia /
+            # unclassified，"conical" 永不成立 —— 这条检查从来没生效过。
+            # 正确判据：锥形类群（albaillellaria）的**完整**标本必须有 landmark。
+            if (img["morphotype"] == "albaillellaria"
+                    and img["attributes"].get("specimen_state") == "complete"):
+                I.append("B_lm_missing:albaillellaria_complete_no_landmarks")
         # C 几何
         if bad_area:
             I.append(f"C_area_mismatch:{bad_area}")
@@ -137,6 +142,11 @@ def audit(tag, d):
         if lm:
             for kk, vv in lm.items():
                 if isinstance(vv, bool):
+                    continue
+                # P6（基部）允许落在图外：管线会另存 clamp 后的 P6_clamped 与
+                # P6_clamped_flag。旧版把 P6 也当越界报错，touch_state 修复后
+                # 新增 landmark 的 5 个面板（plate25_1 等）会误报。
+                if kk == "P6":
                     continue
                 x, y = vv
                 if not (0 <= x < W and 0 <= y < H):
@@ -206,13 +216,13 @@ def audit(tag, d):
             I.append(f"F_imperforate_but_pore:{npore}/{perf}")
         if pst == "absent" and npore > 0:
             I.append("F_absent_but_pore")
-        # G 覆盖：标本像素必须被核心类全覆盖
-        spec = np.zeros((H, W), np.uint8)
-        for cn in ("shell", "apical_portion", "ventral_wing", "dorsal_wing", "spine"):
-            if cn in masks:
-                spec = np.maximum(spec, masks[cn])
-        if int(spec.sum()) == 0:
-            I.append("G_no_specimen_mask")
+        # G 覆盖：shell 掩膜必须存在。
+        # v6：旧版把 5 个核心类并起来再判断"并集非空"，等于只检查"有任一核心标注"，
+        # 永远不会报覆盖缺口（真正的"标本像素未被任何标注覆盖"检查在 audit_cov.py，
+        # 那里有面板前景掩膜 m）。
+        _sh = masks.get("shell")
+        if _sh is None or int(_sh.sum()) == 0:
+            I.append("G_no_shell_mask")
         # H 核心重叠
         acc = np.zeros((H, W), np.int16)
         for cn in CORE:

@@ -42,8 +42,14 @@ def decode(a, H, W):
     return m
 
 
-def fg_mask(g, m):
-    """与 panel_extra_material 完全一致的前景判据。"""
+def fg_mask(g, m, aperture=None):
+    """与 panel_extra_material 完全一致的前景判据（v6 对齐）。
+
+    旧版只做了背景自适应阈值，**没有**扣 5x5 膨胀的标本掩膜、没扣 aperture、
+    也没滤 <40 px 连通块 —— 于是标本边缘 5 px 的"边晕"被大量计成"标本外未覆盖
+    材料"（xiao2017 的 fg_uncovered_outside_specimen 209,705 px 里 rim 占
+    198,398 px，真正远处材料仅 11,307 px），bad_out 排名也被带偏。
+    """
     hist = np.bincount(g.reshape(-1), minlength=256)
     bg = int(np.argmax(hist))
     b = np.concatenate([g[0, :], g[-1, :], g[:, 0], g[:, -1]]).astype(np.float32)
@@ -54,8 +60,19 @@ def fg_mask(g, m):
     if abs(mm - bg) < 12.0:
         return None, "skipped_low_contrast"
     if mm >= bg:
-        return (g > bg + 12.0).astype(np.uint8), "ok"
-    return (g < bg - 12.0).astype(np.uint8), "ok"
+        fg = (g > bg + 12.0).astype(np.uint8)
+    else:
+        fg = (g < bg - 12.0).astype(np.uint8)
+    md = cv2.dilate(m, np.ones((5, 5))).astype(np.uint8)
+    fg = (fg & (1 - md)).astype(np.uint8)
+    if aperture is not None:
+        fg = (fg & (1 - aperture)).astype(np.uint8)
+    l, n = ndi.label(fg)
+    for j in range(1, n + 1):
+        c = (l == j).astype(np.uint8)
+        if int(c.sum()) < 40:
+            fg = fg & (1 - c)
+    return fg, "ok"
 
 
 def run(tag, panels, outdir):
@@ -91,8 +108,13 @@ def run(tag, panels, outdir):
         if miss > 0:
             tot["panels_specimen_uncovered"] += 1
             bad_spec.append((f"{key[0]}_{key[1]}", miss, int(m.sum())))
-        # (b) 前景未覆盖
-        fg, st = fg_mask(g, m)
+        # (b) 前景未覆盖（aperture 与 panel_extra_material 一样要先扣掉）
+        ap = None
+        for a in byimg[rec["id"]]:
+            if cat[a["category_id"]] == "aperture":
+                ap = decode(a, H, W)
+                break
+        fg, st = fg_mask(g, m, ap)
         if fg is None:
             skipped[st] += 1
             tot["panels_fg_skipped"] += 1

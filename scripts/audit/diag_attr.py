@@ -84,18 +84,21 @@ for p in panels:
     if wa is not None:
         a = int((unc_proc & wa).sum())
         if a: print(f"      unc_proc in wing_all      {a}")
-    # 被 largest_comp 丢掉的 vw/dw 碎片
-    for cn, cm in (("ventral_wing", vw), ("dorsal_wing", dw)):
-        if wa is None: continue
-        lost = (wa & (1 - cm)).sum()
+    # 被 largest_comp 丢掉的 vw/dw 碎片（v6：旧版用 wa & (1-cm)，
+    # wa 是两翼并集，对 ventral_wing 会把整片 dorsal_wing 算成"未进 ventral_wing"，
+    # 归因完全反了。这里只统计"两翼并集里既不属于 ventral 也不属于 dorsal"的碎片）
+    if wa is not None:
+        lost = int((wa & (1 - vw) & (1 - dw)).sum())
         if lost:
-            print(f"      {cn}: wing_all 里有 {int(lost)} px 未进该类；"
-                  f"该类连通域 {comp_info(cm)}")
+            print(f"      wing_all 里有 {lost} px 既不在 ventral 也不在 dorsal"
+                  f"（ventral 连通域 {comp_info(vw)} / dorsal {comp_info(dw)}）")
     # 导出丢失：像素属于哪个类，该类的连通域面积分布
     for cn, cm in res["masks"].items():
         lost = int((unc_emit & cm).sum())
         if not lost: continue
         info = comp_info(cm)
-        small = [x for x in info if x[1] < 60]
+        # v6：阈值用该类自己的 MIN_PX（翼 15 / 棘 8 / 孔 60），
+        # 旧版一律 <60 会把 15-59 px 的翼碎片误判成"会被丢弃"
+        small = [x for x in info if x[1] < B.MIN_PX.get(cn, 60)]
         print(f"      emit-lost in {cn:<16} {lost} px；该类连通域(面积,contourArea)="
               f"{sorted(info, key=lambda t: t[0])[:8]}  <60的连通域数={len(small)}")

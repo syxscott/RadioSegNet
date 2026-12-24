@@ -125,7 +125,12 @@ else
   echo "FAIL diag  (见 logs/diag.log)"
   echo "diag" >> "$FAILS"
 fi
-python3 summarize.py --dir results --out results/report.md
+if python3 summarize.py --dir results --out results/report.md; then
+  echo "done summarize"
+else
+  echo "FAIL summarize  (见上方输出)"
+  echo "summarize" >> "$FAILS"
+fi
 if [ -s "$FAILS" ]; then
   echo "FAILED jobs:"
   sort "$FAILS"
