@@ -24,9 +24,12 @@ scripts/
 │   ├── attr_baseline.py  属性任务的多数类基线（不训练）
 │   ├── summarize.py      结果汇总成 Markdown
 │   ├── selfcheck.py      不训练的数据链自检
-│   ├── run_all.sh        实验矩阵（统一默认设置）
+│   ├── preflight.py      服务器 GPU/256px/bf16/磁盘预检
+│   ├── validate_results.py 15 组结果机器验收
+│   ├── run_v6.sh         v6 正式 15 组一键队列（v5 对齐设置）
+│   ├── run_all.sh        实验矩阵（统一默认设置，非 v5 口径）
 │   ├── run_rest_v5.sh    v5 后 9 组的确切运行命令（3090）
-│   └── setup_remote.sh   远端环境准备 + 冒烟
+│   └── setup_remote.sh   远端环境准备 + 预检 + 冒烟
 ├── pipeline/             标注管线与数据集构建
 │   ├── build_dataset.py      三批 COCO 合并 → dataset/
 │   ├── ann_norm.py           标注规范化（1-per-specimen / 边界统一重算 / task_group）
@@ -98,7 +101,36 @@ python run_mt.py --split plateheldout --seeds 0,1,2 --epochs 60   # 按 task_gro
 python adapt.py --task seg --shots 0,4,8,16,32 --ft-lr 2e-4,1e-3 --ft-epochs 5,10
 ```
 
-### 全矩阵
+### 服务器一键跑 v6 15 组（推荐）
+
+数据集不在 git 仓库里，必须单独上传。本地打包并上传（约 20 MB）：
+
+```bash
+tar -czf dataset_v6.tar.gz dataset
+ssh SERVER 'mkdir -p /root/radioseg'
+scp dataset_v6.tar.gz SERVER:/root/radioseg/
+ssh SERVER 'mkdir -p /root/radioseg/exp'
+scp -r scripts/experiments/. SERVER:/root/radioseg/exp/
+```
+
+服务器上：
+
+```bash
+cd /root/radioseg
+tar -xzf dataset_v6.tar.gz
+sha256sum dataset/annotations.json   # 仅标注文件：790d2c9e910162fb
+cd exp
+python3 -c 'import rsdata; print(rsdata.dataset_sha())'  # 完整身份：298d6d2f4945096b
+bash setup_remote.sh                 # CUDA/bf16/256px 三模型预检 + 冒烟
+JOBS=4 bash run_v6.sh                # 24GB；16GB 用 JOBS=3
+```
+
+`run_v6.sh` 固定 v5 的实际任务设置（run.py 40 epoch/BS16；boundary 5 seeds；
+mt 30 epoch/BS12/2 seeds；adapt 40 epoch/BS16/2 seeds），输出到 `results_v6/`，
+最后调用 `validate_results.py` 验收 15 组 + diag + 属性基线 + report。
+`run_all.sh` 只是统一默认矩阵（60 epoch/3 seeds/BS12），**不是 v5 口径**。
+
+### 自定义全矩阵
 
 ```bash
 EPOCHS=60 SEEDS=0,1,2 JOBS=4 bash run_all.sh

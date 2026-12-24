@@ -76,12 +76,47 @@ def class_names(coco):
     return [c["name"] for c in coco["categories"]]
 
 
+_DATASET_SHA_CACHE = {}
+
+
+def _hash_file_into(h, path):
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(1024 * 1024)
+            if not block:
+                break
+            h.update(block)
+
+
 def dataset_sha():
-    """dataset/annotations.json 的短哈希（写进结果 JSON，便于发现"结果与数据不同代"）。"""
+    """返回数据集身份的短哈希：annotations + splits + 全部图像内容。
+
+    只哈希 annotations.json 会在图像被替换或 splits.json 被修改时仍然复用旧缓存/旧结果。
+    正式队列的 FORCE=0 断点续跑和结果验收都依赖这个身份，必须覆盖全部训练输入。
+    """
     import hashlib
-    p = os.path.join(DATASET, "annotations.json")
-    with open(p, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()[:16]
+    root = os.path.abspath(DATASET)
+    cached = _DATASET_SHA_CACHE.get(root)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    for rel in ("annotations.json", "splits.json"):
+        p = os.path.join(root, rel)
+        h.update(rel.encode("utf-8")); h.update(b"\0")
+        if os.path.exists(p):
+            _hash_file_into(h, p)
+        else:
+            h.update(b"<missing>")
+        h.update(b"\0")
+    coco = load_coco()
+    files = sorted({str(im["file_name"]).replace("\\", "/") for im in coco["images"]})
+    for rel in files:
+        h.update(rel.encode("utf-8")); h.update(b"\0")
+        _hash_file_into(h, os.path.join(root, rel.replace("/", os.sep)))
+        h.update(b"\0")
+    value = h.hexdigest()[:16]
+    _DATASET_SHA_CACHE[root] = value
+    return value
 
 
 def norm_specimen(s):
@@ -105,18 +140,19 @@ def prepare(size, force=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
     # 缓存名里带 annotations.json 的短哈希：重建数据集后旧缓存自动失效，
     # 不会静默读到上一版（v3 曾因 9940 -> 9950 而读到旧缓存）。
-    import hashlib
-    _ann = os.path.join(DATASET, "annotations.json")
-    if os.path.exists(_ann):
-        with open(_ann, "rb") as _f:
-            _h = hashlib.sha256(_f.read()).hexdigest()[:10]
-    else:
-        _h = "noann"
+    # v6：缓存键使用完整数据集身份（标注 + 划分 + 图像内容），
+    # 图像被替换时不能继续读到旧缓存。
+    _h = dataset_sha()
     cache = os.path.join(CACHE_DIR, "cache_%s_%d_%s.npz" % (CACHE_SCHEMA, size, _h))
     if os.path.exists(cache) and not force:
-        with np.load(cache) as z:
-            _CACHE[key] = (z["imgs"], z["multi"], z["masks"], list(z["ids"]))
-        return _CACHE[key]
+        try:
+            with np.load(cache) as z:
+                _CACHE[key] = (z["imgs"], z["multi"], z["masks"], list(z["ids"]))
+            return _CACHE[key]
+        except Exception:
+            # v6：旧版并发直接写最终 .npz，可能留下半写文件；读到坏缓存时
+            # 不把错误抛给作业，而是删掉旧文件并重建（下方原子写）。
+            pass
 
     coco = load_coco()
     cats = coco["categories"]
@@ -149,12 +185,29 @@ def prepare(size, force=False):
         m[i_bnd] = (sh & (1 - er)) > 0
         with Image.open(os.path.join(DATASET, im["file_name"])) as f:
             g0 = np.asarray(f.convert("L"))
+        # v6：图片必须是 COCO 声明的尺寸。可解码但尺寸不符的图片会让
+        # letterbox 有效区与标注坐标静默错位（之前完全没检查）。
+        if g0.shape != (H, W):
+            raise ValueError("图片尺寸与 COCO 不一致: %s actual=%s expected=%s" %
+                             (im["file_name"], g0.shape, (H, W)))
         pad = letterbox_mask(g0, size)
         g = letterbox(g0, size, fill=0, is_label=False)
         imgs.append(g); multi.append(m); masks.append(pad); ids.append(im["id"])
     imgs = np.stack(imgs); multi = np.stack(multi)
     masks = np.stack(masks); ids = np.asarray(ids)
-    np.savez_compressed(cache, imgs=imgs, multi=multi, masks=masks, ids=ids)
+    # v6：**原子写缓存**。run_all.sh 会同时启动 3-4 个作业，冷缓存时
+    # 多个进程会同时 prepare(256)；旧版直接 np.savez_compressed(cache, ...)，
+    # 后启动的进程可能看到"文件已存在"并 np.load 半写文件，整个作业失败。
+    # 现在每个进程写同目录唯一临时文件，完成后 os.replace 原子替换。
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".cache_", suffix=".npz", dir=CACHE_DIR)
+    os.close(fd)
+    try:
+        np.savez_compressed(tmp, imgs=imgs, multi=multi, masks=masks, ids=ids)
+        os.replace(tmp, cache)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     _CACHE[key] = (imgs, multi, masks, list(ids))
     return _CACHE[key]
 
@@ -226,7 +279,7 @@ def split_ids(coco, mode, seed=20261223, n_val=2, n_test=3, dedup=True):
         plates = sorted({im["plate_id"] for im in xy})
         sh = plates[:]
         random.Random(seed).shuffle(sh)
-        te = sh[:n_test]; va = sh[n_test:n_test + n_val]; tr = sh[n_test + n_val:]
+        va = sh[n_test:n_test + n_val]; tr = sh[n_test + n_val:]
         out = {"train": [], "val": [], "test": []}
         for im in xy:
             if im["plate_id"] in tr: out["train"].append(im["id"])

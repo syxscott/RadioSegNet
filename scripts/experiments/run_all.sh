@@ -10,10 +10,10 @@
 # 用 | 分隔，避免 set -- 把 --class-weight 当成位置参数。
 set -u
 cd "$(dirname "$0")"
-mkdir -p results logs
+mkdir -p results logs || { echo "无法创建 results/logs" >&2; exit 1; }
 # 失败作业名逐行追加；结束时非空则整体 exit 1，避免自动化把失败当成功。
 FAILS="logs/.failed"
-: > "$FAILS"
+: > "$FAILS" || { echo "无法写入 $FAILS" >&2; exit 1; }
 
 EPOCHS=${EPOCHS:-60}
 SEEDS=${SEEDS:-0,1,2}
@@ -22,7 +22,10 @@ SIZE=${SIZE:-256}
 BS=${BS:-12}
 # 单卡 16 GB：每个作业约 2.5-4 GB，JOBS 默认 3，别开 6。
 JOBS=${JOBS:-3}
+case "$JOBS" in ''|*[!0-9]*) echo "JOBS 必须是正整数" >&2; exit 1 ;; esac
+[ "$JOBS" -ge 1 ] || { echo "JOBS 必须 >= 1" >&2; exit 1; }
 ONLY=${ONLY:-all}
+case "$ONLY" in all|seg|boundary|attr|mt|adapt) ;; *) echo "ONLY 必须是 all/seg/boundary/attr/mt/adapt，当前 $ONLY" >&2; exit 1 ;; esac
 FORCE=${FORCE:-0}
 # 1 = 剔除与 val/test 重复标本的 train 面板（默认，防评估泄漏）；0 = 保留。
 DEDUP=${DEDUP:-1}
@@ -45,6 +48,10 @@ run_one() {
     echo "${task}_${split}${tag}" >> "$FAILS"
     return 1
   fi
+}
+
+wait_slot() {
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 5; done
 }
 
 run_bg() {
@@ -95,6 +102,7 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "mt" ]; then
   echo "=== 多头（按 task_group 拆头）==="
   MT_FORCE=""; [ "$FORCE" = "1" ] && MT_FORCE="--force"
   for split in plateheldout specimen; do
+    wait_slot
     run_bg "mt_${split}" python3 run_mt.py --split "$split" --seeds "$SEEDS" \
       --split-seed "$SPLIT_SEED" --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
       $MT_FORCE $DEDUP_FLAG --out "results/mt_${split}.json" &
@@ -106,6 +114,7 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "adapt" ]; then
   echo "=== 域适应 ==="
   AD_FORCE=""; [ "$FORCE" = "1" ] && AD_FORCE="--force"
   for task in seg boundary; do
+    wait_slot
     run_bg "adapt_${task}" python3 adapt.py --task "$task" --shots 0,4,8,16,32 \
       --ft-lr 2e-4,1e-3 --ft-epochs 5,10 --epochs "$EPOCHS" --size "$SIZE" --bs "$BS" \
       --seeds "$SEEDS" --split-seed "$SPLIT_SEED" $AD_FORCE $DEDUP_FLAG \
@@ -114,7 +123,15 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "adapt" ]; then
   wait
 fi
 
-echo "=== 诊断与汇总 ==="
+echo "=== 属性基线与诊断汇总 ==="
+# 正式队列必须生成多数类基线，否则汇总表的属性基线列为空。
+if python3 attr_baseline.py --split-seed "$SPLIT_SEED" $DEDUP_FLAG \
+    --out results/attr_majority_baseline.json > logs/attr_baseline.log 2>&1; then
+  echo "done attr_baseline"
+else
+  echo "FAIL attr_baseline  (见 logs/attr_baseline.log)"
+  echo "attr_baseline" >> "$FAILS"
+fi
 # diag 必须收到同一个 --size：它统计的是 letterbox 后的像素占比，
 # 用默认 256 而实验跑 512 时，class_pixel_pct 与实验结果对不上。
 # --split-seed / $DEDUP_FLAG 必须与上面各任务一致：diag 统计的是同一套划分。

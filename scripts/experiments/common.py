@@ -10,6 +10,8 @@
 写错成 C order 会让掩膜整体转置，形状不变、不报错，但 IoU 直接崩。
 """
 import os
+import json
+import tempfile
 import numpy as np
 
 def _find_root():
@@ -31,6 +33,40 @@ def _find_root():
 
 
 REPO_ROOT = _find_root()
+
+
+def atomic_write_text(path, text):
+    """文本原子落盘，供 report.md 等非 JSON 交付物使用。"""
+    path = os.path.abspath(path)
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".text_", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def atomic_write_json(path, obj):
+    """JSON 原子落盘：先写同目录临时文件，再 os.replace。
+
+    训练/适配/汇总都直接写结果文件；中断会留下截断 JSON，下一轮又按
+    "文件存在" 跳过，造成静默缺组。原子写保证读者只看到完整旧文件或完整新文件。
+    """
+    path = os.path.abspath(path)
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".json_", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 # ------------------------------------------------------------------ 编解码
@@ -155,6 +191,23 @@ def seg_label_map(multi_i, names, include_stuff):
     for cname in order:
         out[multi_i[names.index(cname)]] = classes.index(cname) + 1
     return out, classes
+
+
+def safe_batch_size(n, requested):
+    """选一个不会产生 BatchNorm 单样本尾批的 batch size。
+
+    只在余数为 1 时缩批；不能要求 n 必须整除 bs（例如 n=592、bs=12 时
+    余 4 完全安全，旧 v6 实现却一路降到 8，悄悄改变源域训练步数）。
+    n < 2 时无法训练 BatchNorm，直接报错。
+    """
+    if n < 2:
+        raise ValueError("BatchNorm 训练至少需要 2 个样本，当前 %d" % n)
+    bs = min(int(requested), n)
+    while bs > 2 and n % bs == 1:
+        bs -= 1
+    if bs < 2 or n % bs == 1:
+        bs = n
+    return bs
 
 
 def class_weights(hist, n_cls, mode="sqrt"):

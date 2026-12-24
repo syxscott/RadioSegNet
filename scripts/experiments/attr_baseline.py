@@ -15,11 +15,11 @@
 用途：模型 macroF1 不高于 train_majority 基线 -> 该属性上模型不优于常量预测。
 **不看模型预测**，只依赖 dataset 与划分，与硬件 / 训练种子无关。
 """
-import os, io, json, argparse
+import os, argparse
 from collections import Counter
 import numpy as np
 import rsdata
-from common import macro_f1
+from common import macro_f1, atomic_write_json
 
 
 def split_majority_stats(values):
@@ -83,6 +83,7 @@ def main():
     rows = rsdata.attributes(coco)
     byid = {r["id"]: r for r in rows}
     out = {"split_seed": a.split_seed, "dedup": not a.no_dedup,
+           "dataset_sha": rsdata.dataset_sha(),
            "definition": ("majority class and vocabulary chosen on TRAIN only; "
                           "fixed prediction evaluated on val/test; OOV excluded "
                           "(same rule as run.py); macroF1 over GT-present classes"),
@@ -111,8 +112,7 @@ def main():
                                "split_majority_descriptive": sm}
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    with io.open(a.out, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=1)
+    atomic_write_json(a.out, out)
     for mode in ("literature", "plateheldout", "specimen"):
         print("==", mode, "(train-majority baseline)")
         for k, v in out["splits"][mode]["train_majority"].items():

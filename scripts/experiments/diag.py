@@ -7,9 +7,10 @@
 class_pixel_pct 和 trivial_majority_class_IoU；而且只跑 literature/indomain，
 漏了 specimen。现在三个划分都跑，且所有统计都按 masks 过滤补零区。
 """
-import os, io, json, argparse
+import os, json, argparse
 import numpy as np
 import rsdata
+from common import atomic_write_json
 
 
 def main():
@@ -27,7 +28,7 @@ def main():
     imgs, multi, masks, ids = rsdata.prepare(a.size)
     idpos = {v: i for i, v in enumerate(ids)}
     out = {"size": a.size, "split_seed": a.split_seed, "dedup": not a.no_dedup,
-           "class_names": names, "splits": {}}
+           "dataset_sha": rsdata.dataset_sha(), "class_names": names, "splits": {}}
 
     for mode in ("literature", "plateheldout", "specimen"):
         if mode == "specimen":
@@ -42,6 +43,11 @@ def main():
             # 逐类像素数：只统计有效区
             px = np.array([int((sub[:, c] & msk).sum()) for c in range(len(names))])
             total = int(msk.sum())
+            # 背景也是多数类候选：旧版只取 17 个前景类的 px.max()，
+            # 而 9 个 split 的背景都是最大类，literature/test 因此报 0.1916
+            #  instead of 真背景 IoU 0.6486。
+            fg_union = int((sub.any(axis=1) & msk).sum())
+            px_with_bg = np.concatenate([[total - fg_union], px])
             d[nm] = {
                 "panels": len(pos),
                 "valid_pixels": total,
@@ -50,7 +56,9 @@ def main():
                 "class_px_per_panel": {names[c]: round(float(px[c]) / max(1, len(pos)), 2)
                                        for c in range(len(names))},
                 "trivial_all_background_mIoU": 0.0,
-                "trivial_majority_class_IoU": round(float(px.max() / max(1, total)), 4),
+                "trivial_majority_class": ("background" if int(px_with_bg.argmax()) == 0
+                                            else names[int(px_with_bg.argmax()) - 1]),
+                "trivial_majority_class_IoU": round(float(px_with_bg.max() / max(1, total)), 4),
             }
         out["splits"][mode] = d
 
@@ -72,8 +80,7 @@ def main():
     out["shell_boundary_line_width_by_source"] = lw
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
-    with io.open(a.out, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=1)
+    atomic_write_json(a.out, out)
     print(json.dumps(out, ensure_ascii=False, indent=1)[:4000])
 
 

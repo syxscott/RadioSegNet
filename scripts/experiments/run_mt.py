@@ -24,14 +24,14 @@
 **第 0 类（背景）的三个指标**，长度恒为 3 —— mIoU 和 per_class 全是错数。
 现在改为 `arr[:, 0, :]` / `arr[:, 1, :]` / `arr[:, 2, :]`。
 """
-import os, io, json, time, argparse, random
+import os, time, argparse, random
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 
 import rsdata
-from common import boundary_f1, IoUAccumulator, class_weights, mean_std
+from common import boundary_f1, IoUAccumulator, class_weights, mean_std, atomic_write_json
 from rsmodel import MultiHeadUNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -110,6 +110,10 @@ def main():
     # v6：MultiHeadUNet 与 UNet 同样要求 H/W 能被 16 整除
     if a.size % 16:
         raise SystemExit("--size 必须是 16 的倍数（U-Net 4 次下采样/上采样对齐），当前 %d" % a.size)
+    if a.bs < 2:
+        raise SystemExit("--bs 必须 >= 2（BatchNorm 在 batch=1 时会崩），当前 %d" % a.bs)
+    if a.epochs < 1:
+        raise SystemExit("--epochs 必须 >= 1（0 轮不会训练）")
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     if os.path.exists(a.out) and not a.force:
         print("skip %s (exists; --force to rerun)" % a.out, flush=True)
@@ -214,6 +218,9 @@ def main():
 
         best = -1.0; hist_out = []
         ckpt = a.out.replace(".json", "_s%d.pt" % sd)
+        # v6：重跑前删旧 checkpoint，避免本次没有新 best 时加载上一次运行的权重
+        if os.path.exists(ckpt):
+            os.remove(ckpt)
         for ep in range(1, a.epochs + 1):
             net.train(); tot = 0.0; nb = 0; t0 = time.time()
             for x, y, pad, vh in dl:
@@ -264,6 +271,8 @@ def main():
     sp_ref = rsdata.split_ids(coco, a.split, seed=a.split_seed, dedup=not a.no_dedup) \
         if a.split != "specimen" else rsdata.specimen_groups(coco, seed=a.split_seed)
     out = {"task": "multitask", "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
+           "dataset_sha": rsdata.dataset_sha(), "size": a.size, "bs": a.bs,
+           "base": a.base, "lr": a.lr,
            "epochs": a.epochs, "heads": heads, "runs": runs,
            "split_ids": {k: sorted(v) for k, v in sp_ref.items()},
            "split_plates": rsdata.split_plates(coco, a.split, seed=a.split_seed,
@@ -277,8 +286,7 @@ def main():
            "per_head_test": {h: agg_head("test", h) for h in heads},
            "per_head_val_dice": {h: agg_head("val", h, "mDice") for h in heads},
            "per_head_test_dice": {h: agg_head("test", h, "mDice") for h in heads}}
-    with io.open(a.out, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=1)
+    atomic_write_json(a.out, out)
     print("== multitask/%s seeds=%s split_seed=%d ==" % (a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1"):
         if out[k]:

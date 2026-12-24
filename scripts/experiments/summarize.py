@@ -7,7 +7,9 @@
 `val_bF1_tol1` / `test_bF1_tol1`），导致边界实验全输出 —；而且完全不支持
 run_mt.py 的 multitask；attr 某次运行返回 error 时会 KeyError。
 """
-import os, io, json, argparse, glob, math
+import os, io, json, argparse, glob, math, sys
+
+from common import atomic_write_text
 
 
 def is_adapt(d):
@@ -34,6 +36,7 @@ def main():
     a = ap.parse_args()
 
     R = {}
+    bad_json = []
     for f in sorted(glob.glob(os.path.join(a.dir, "*.json"))):
         b = os.path.basename(f)
         if b.startswith("smoke") or b in ("diag.json", "split_plates.json"):
@@ -41,11 +44,15 @@ def main():
         try:
             with io.open(f, encoding="utf-8") as fh:
                 d = json.load(fh)
-        except Exception:
+        except Exception as ex:
+            bad_json.append((b, str(ex)))
             continue
         if "task" not in d:
             continue
         R[b[:-5]] = d
+    if bad_json:
+        for b, ex in bad_json:
+            print("错误：结果 JSON 损坏 %s: %s" % (b, ex), file=sys.stderr)
 
     # 属性任务的多数类基线（attr_baseline.py 产出；没有就留空列）
     BL = None
@@ -55,37 +62,49 @@ def main():
                 BL = json.load(fh)
         except Exception:
             pass
-    # v6：基线必须与结果同口径（同一 split_seed / 同一 dedup），否则
-    # DEDUP=0 或改 --split-seed 时会静默用错基线（train 词表 601 vs 592）。
+    # v6：当前数据集哈希 + 基线必须与结果**精确**同口径。
+    # 旧版用集合成员判断，split_seed=20261223 与 1 混合时仍会共用同一基线。
+    try:
+        import rsdata as _rs0
+        _current_sha = _rs0.dataset_sha()
+    except Exception as ex:
+        raise SystemExit("无法读取当前数据集（RS_DATASET=%s）: %s" %
+                         (os.environ.get("RS_DATASET", "default"), ex))
     if BL is not None:
         _seeds = {d.get("split_seed") for d in R.values() if d.get("split_seed") is not None}
         _dedups = {d.get("dedup") for d in R.values() if "dedup" in d}
         _bad = None
-        if _seeds and BL.get("split_seed") not in _seeds:
+        if BL.get("dataset_sha") != _current_sha:
+            _bad = "dataset_sha 基线=%s 当前=%s" % (BL.get("dataset_sha"), _current_sha)
+        elif len(_seeds) > 1 or len(_dedups) > 1:
+            _bad = "结果本身混了多套口径 split_seed=%s dedup=%s" % (sorted(_seeds), sorted(_dedups))
+        elif _seeds and BL.get("split_seed") not in _seeds:
             _bad = "split_seed 基线=%s 结果=%s" % (BL.get("split_seed"), sorted(_seeds))
         elif _dedups and BL.get("dedup") not in _dedups:
             _bad = "dedup 基线=%s 结果=%s" % (BL.get("dedup"), sorted(_dedups))
         if _bad:
             print("警告：多数类基线与结果口径不一致（%s），忽略基线列；"
-                  "请用同一 --split-seed/--no-dedup 重跑 attr_baseline.py" % _bad)
+                  "请用同一数据集/--split-seed/--no-dedup 重跑 attr_baseline.py" % _bad)
             BL = None
 
     L = []
     A = L.append
-    A("# RadioSegNet 基线实验结果（v5）\n")
-    # v6：结果 JSON 若没记 dataset_sha（v5 的 15 组都没有），而数据集已重建，
-    # 这张表就是"旧数据的结果 + 新数据的基线"混算，必须显式标注。
-    if not any("dataset_sha" in d for d in R.values()):
-        A("> ⚠️ **本目录的结果 JSON 未记录 dataset_sha，且 dataset/annotations.json 已在 v6 重建**"
-          "（711 面板 / 9975 标注，touch_state 修复后 209 个面板从误标 partial 恢复 complete）。"
-          "**下表数字基于 v5 数据集（9950 标注），与当前数据不再对应，需在 GPU 上重跑后更新。**\n")
-    # 标注数从当前 dataset 动态读（v6 重建后是 9975，硬编码 9950 会与 stale 注记自相矛盾）
-    try:
-        import rsdata as _rs
-        _coco = _rs.load_coco()
-        _n_img, _n_ann = len(_coco["images"]), len(_coco["annotations"])
-    except Exception:
-        _n_img, _n_ann = 711, 0
+    A("# RadioSegNet 基线实验结果\n")
+    A("dataset_sha: `%s`\n" % _current_sha)
+    # v6：逐结果核对 dataset_sha。旧版只要"任一结果"有 sha 就不报警，
+    # 旧+新混合时反而静默；现在缺 sha 或哈希不匹配都明确列出。
+    _missing_sha = sorted(k for k, d in R.items() if not d.get("dataset_sha"))
+    _wrong_sha = sorted(k for k, d in R.items()
+                        if d.get("dataset_sha") and d["dataset_sha"] != _current_sha)
+    if _missing_sha or _wrong_sha:
+        A("> ⚠️ **结果与当前数据集版本不一致**（当前 dataset_sha=%s）：" % _current_sha)
+        if _missing_sha:
+            A("> 缺 dataset_sha: %s" % ", ".join(_missing_sha))
+        if _wrong_sha:
+            A("> 哈希不匹配: %s" % ", ".join(_wrong_sha))
+        A("> **这些结果不能作为当前 v6 数据集的正式结论；需在 GPU 上重跑。**\n")
+    _coco = _rs0.load_coco()
+    _n_img, _n_ann = len(_coco["images"]), len(_coco["annotations"])
     A("数据：%d 面板 / **%s** 标注 / 17 类。" % (_n_img, format(_n_ann, ",").replace(",", " ")))
     A("图像 letterbox 到 256×256（不拉伸），**补零区已从 loss 与指标中 mask 掉**。")
     A("多种子结果给 **mean ± std**；划分种子固定 `%s`。\n" %
@@ -327,9 +346,10 @@ def main():
             A("| %s | %s | %s | %s | %s | %s |" % (kk, n_s, lr_s, ep_s, fmt(fe), fmt(te)))
 
     txt = "\n".join(L) + "\n"
-    with io.open(a.out, "w", encoding="utf-8", newline="\n") as f:
-        f.write(txt)
+    atomic_write_text(a.out, txt)
     print(txt)
+    if bad_json:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

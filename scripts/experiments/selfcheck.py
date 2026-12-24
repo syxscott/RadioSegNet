@@ -102,8 +102,14 @@ for m in ("literature", "plateheldout", "specimen"):
     for k in ev:
         ck(k in rows[0], "evaluable_attributes 返回了 attributes() 没有的键: %s" % k)
 
-print("=== 聚合工具（common.mean_std / macro_f1）===")
-from common import mean_std, macro_f1 as macro_f1_cls, IoUAccumulator
+print("=== 聚合工具（common.mean_std / macro_f1 / safe_batch_size）===")
+from common import mean_std, macro_f1 as macro_f1_cls, IoUAccumulator, safe_batch_size
+# v6 回归：只避开余 1 的尾批，不能要求整除（592/12 余 4 安全；
+# 3/2 余 1 且不能降到 1，退到 bs=n=3）。
+ck(safe_batch_size(592, 12) == 12, "safe_batch_size(592,12) 应保持 12")
+ck(safe_batch_size(592, 16) == 16, "safe_batch_size(592,16) 应保持 16")
+ck(safe_batch_size(3, 2) == 3, "safe_batch_size(3,2) 应退到 3")
+ck(safe_batch_size(5, 4) == 3, "safe_batch_size(5,4) 应退到 3")
 ck(mean_std([None, None]) is None, "mean_std 全 None 应返回 None（空头）")
 ck(mean_std([0.5, None])["n"] == 1, "mean_std 没有过滤 None")
 ck(mean_std([float("nan"), 1.0])["n"] == 1, "mean_std 没有过滤 NaN")
@@ -130,15 +136,15 @@ print("  IoU(1)=%.4f  present=%s" % (_iou[1], _pres.tolist()))
 print("=== 数据集 __getitem__ / 模型前向 ===")
 try:
     import torch
-    from common import SegDS, AttrDS
-    from rsmodel import UNet, AttrNet, MultiHeadUNet
 except Exception as ex:
-    # 只吞「torch 装不上」这一种情况。别用宽 except —— 四元组解包写错、
-    # 形状不对都会变成「跳过」，等于把全部 torch 侧检查静默作废。
+    # 只吞「torch 本身装不上」这一种情况。common / rsmodel 的导入错误
+    # 必须直接失败，否则会把模型代码 bug 静默跳过（v6 审查漏检点）。
     print("  跳过（本机 torch 不可用: %s）" % str(ex)[:80])
     torch = None
 
 if torch is not None:
+    from common import SegDS, AttrDS
+    from rsmodel import UNet, AttrNet, MultiHeadUNet
     sp = rsdata.split_ids(coco, "plateheldout")
     core = ["shell", "apical_portion", "ventral_wing", "dorsal_wing", "spine", "aperture"]
     labs = np.stack([rsdata.to_single(multi[i], names, core) for i in range(len(ids))])

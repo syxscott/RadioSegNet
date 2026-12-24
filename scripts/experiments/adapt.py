@@ -32,16 +32,15 @@ xiao2021 按**归一化标本号**切成 ft_pool / ft_eval 两半（各约 44 �
 但 `--epochs` 这个超参本身是在 xiao2021 上调出来的（间接泄漏），
 严格做法是把 xiao2021 再切出第三块做超参选择。这一点在报告里必须写明。
 """
-import os, io, json, time, argparse, random
+import os, time, argparse, random
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 import rsdata
 from common import (SegDS, IoUAccumulator, boundary_f1, class_weights,
-                    CORE_CLASSES, seg_label_map)
+                    safe_batch_size, atomic_write_json, CORE_CLASSES, seg_label_map)
 from rsmodel import UNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -113,6 +112,8 @@ def main():
         raise SystemExit("--size 必须是 16 的倍数（U-Net 4 次下采样/上采样对齐），当前 %d" % a.size)
     if a.bs < 2:
         raise SystemExit("--bs 必须 >= 2（BatchNorm 在 batch=1 时会崩），当前 %d" % a.bs)
+    if a.epochs < 1:
+        raise SystemExit("--epochs 必须 >= 1（0 轮会用随机权重写结果）")
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     if os.path.exists(a.out) and not a.force:
         print("skip %s (exists; --force to rerun)" % a.out, flush=True)
@@ -166,14 +167,9 @@ def main():
         # BatchNorm 收到 1 个样本会崩：把 bs 降到能整除 len(ds) 的值。
         # **不要 drop_last** —— k=16/32 时 drop_last 会丢掉 25% 的少样本。
         n = len(ds)
-        bs = min(a.bs, n)
-        # v6：选**能整除 n** 的 bs。旧版只处理 n%bs==1，--shots 3 --bs 2 时
-        # 3%2==1 -> bs 降到 1，drop_last=False 的最后一批仍是 1 个样本，
-        # BatchNorm 直接崩。n 为质数时退到 bs=n（n>=2，BatchNorm 安全）。
-        while bs > 1 and n % bs != 0:
-            bs -= 1
-        if bs < 2:
-            bs = n
+        # 只避开余 1 的尾批；不能要求整除（592/12 余 4 是安全的，
+        # 旧 v6 实现却降到 8，悄悄把源域每 epoch 50 step 变成 74 step）。
+        bs = safe_batch_size(n, a.bs)
         opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
         sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
         # 小样本（k <= 32）用 num_workers=0：反复拉起销毁 64 个工作进程既慢又易漏句柄
@@ -196,6 +192,10 @@ def main():
     # v6：容忍尾逗号/空项（旧版 "--shots 0,4," 会 ValueError 直接退出）
     ft_lrs = [float(x) for x in a.ft_lr.split(",") if x.strip()]
     ft_eps = [int(x) for x in a.ft_epochs.split(",") if x.strip()]
+    if not ft_lrs or any(x <= 0 for x in ft_lrs):
+        raise SystemExit("--ft-lr 必须全是正数")
+    if not ft_eps or any(x < 1 for x in ft_eps):
+        raise SystemExit("--ft-epochs 必须全是 >=1 的整数")
     runs = []
     for sd in seeds:
         torch.manual_seed(sd); np.random.seed(sd); random.seed(sd)
@@ -261,6 +261,8 @@ def main():
         # 以前靠 "zero_shot" in d 判断，v5 改了输出结构后就失效了。
         "kind": "adapt",
         "task": a.task, "seeds": seeds, "split_seed": a.split_seed,
+        "dataset_sha": rsdata.dataset_sha(), "size": a.size, "bs": a.bs,
+        "base": a.base, "lr": a.lr,
         "dedup": not a.no_dedup,
         "epochs": a.epochs, "source": "xy2022",
         "ft_pool": "xiao2021(按标本切一半)", "ft_eval": "xiao2021(另一半)",
@@ -283,8 +285,7 @@ def main():
             "ft_lr": sorted({b["ft_lr"] for b in rows}),
             "ft_epochs": sorted({b["ft_epochs"] for b in rows}),
         }
-    with io.open(a.out, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=1)
+    atomic_write_json(a.out, out)
     print("== adapt/%s seeds=%s split_seed=%d ==" % (a.task, seeds, a.split_seed))
     for k in ("zero_shot_ft_eval", "zero_shot_test"):
         if out[k]:

@@ -9,7 +9,7 @@ mkdir -p results logs
 
 echo "=== 1. 依赖检查（只需 torch / numpy / cv2 / PIL）==="
 python3 - <<'PY'
-import sys
+import os, sys
 need = ["torch", "numpy", "cv2", "PIL"]
 missing = []
 for m in need:
@@ -22,10 +22,25 @@ if missing:
 import torch
 print("torch", torch.__version__, "cuda", torch.cuda.is_available(),
       torch.cuda.get_device_name(0) if torch.cuda.is_available() else "")
+# v6：CPU 版 torch / 驱动不匹配时旧版只打印 cuda False 然后继续，
+# 正式队列会在 CPU 上跑很久才失败。默认必须 CUDA 可用；显式 ALLOW_CPU=1 才放行。
+if not torch.cuda.is_available():
+    if os.environ.get("ALLOW_CPU") == "1":
+        print("警告：ALLOW_CPU=1，继续使用 CPU（仅调试）")
+    else:
+        print("错误：CUDA 不可用。请检查 GPU、驱动和 torch 安装；"
+              "如确需 CPU 调试请设 ALLOW_CPU=1")
+        sys.exit(1)
+if torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+    print("错误：当前 GPU 不支持 bfloat16，而训练代码固定使用 bf16 autocast")
+    sys.exit(1)
 PY
 
 echo "=== 2. 数据自检 ==="
 python3 selfcheck.py
+
+echo "=== 2.5 正式尺寸 GPU 预检（256px / bf16 / 三模型 forward+backward）==="
+python3 preflight.py --size 256 --expect-sha "${RS_EXPECT_SHA:-298d6d2f4945096b}"
 
 echo "=== 3. 冒烟（1 epoch / 64px / 单种子）==="
 # v6：冒烟失败必须让脚本非零退出（旧版用 "&& echo OK || { echo FAIL; tail; }"，
@@ -68,4 +83,4 @@ if [ "$SMOKE_FAIL" -ne 0 ]; then
   echo "=== 冒烟有失败项，见上方日志 ===" >&2
   exit 1
 fi
-echo "=== 全部冒烟完成。正式跑: EPOCHS=60 SEEDS=0,1,2 bash run_all.sh ==="
+echo "=== 全部冒烟完成。正式跑 v6 15 组: JOBS=4 bash run_v6.sh ==="

@@ -19,7 +19,7 @@ spine/aperture）+ 可选 ignore_region。这 6 类经审计是**像素级互斥
 与 `--seeds`（训练随机性）是两个独立参数。v3 把两者混用，导致每个训练种子都在
 不同的测试图版上评测，val/test 方差被夸大。
 """
-import os, io, json, time, argparse, random
+import os, time, argparse, random
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -27,7 +27,7 @@ from torch.utils.data import DataLoader
 
 import rsdata
 from common import (SegDS, AttrDS, boundary_f1, IoUAccumulator,
-                    macro_f1, class_weights, mean_std)
+                    macro_f1, class_weights, mean_std, atomic_write_json)
 from rsmodel import UNet, AttrNet
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -415,6 +415,8 @@ def main():
         print("  [seed %d] %.1fs" % (sd, r["seconds"]), flush=True)
 
     agg = {"task": a.task, "split": a.split, "seeds": seeds, "split_seed": a.split_seed,
+           "dataset_sha": rsdata.dataset_sha(), "size": a.size, "bs": a.bs,
+           "base": a.base, "lr": a.lr,
            "epochs": a.epochs, "class_weight": a.class_weight,
            "ignore_stuff": bool(a.ignore_stuff), "dedup": not a.no_dedup, "runs": runs}
     ms = mean_std       # 空头/空属性过滤在 common.mean_std 里，selfcheck 直接测它
@@ -432,8 +434,7 @@ def main():
         agg["val_macroF1"] = ms([(r.get("val_macroF1") if r.get("val_macroF1") is not None
                                   else r.get("best_val_macroF1")) for r in runs])
         agg["test_macroF1"] = ms([r.get("test_macroF1") for r in runs])
-    with io.open(a.out, "w", encoding="utf-8") as f:
-        json.dump(agg, f, ensure_ascii=False, indent=1)
+    atomic_write_json(a.out, agg)
     print("  == %s/%s seeds=%s split_seed=%d ==" % (a.task, a.split, seeds, a.split_seed))
     for k in ("val_mIoU", "test_mIoU", "val_bF1_tol1", "test_bF1_tol1",
               "val_bF1_tol2", "test_bF1_tol2", "val_macroF1", "test_macroF1"):
